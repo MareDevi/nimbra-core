@@ -23,6 +23,13 @@ const FOLDERS: &[(&str, &str)] = &[
     ("SPAM", "junkemail"),
     ("ARCHIVE", "archive"),
 ];
+const SKIPPED_FOLDERS: &[&str] = &[
+    "outbox",
+    "syncissues",
+    "conversationhistory",
+    "searchfolders",
+];
+const MAX_FOLDERS: usize = 5_000;
 const DELTA_PAGES: usize = 12;
 const META: &str = "id,parentFolderId,subject,bodyPreview,from,toRecipients,ccRecipients,receivedDateTime,isRead,isDraft,flag,hasAttachments,importance";
 
@@ -32,11 +39,26 @@ struct Folder {
     id: String,
     display_name: String,
     #[serde(default)]
+    parent_folder_id: String,
+    #[serde(default, rename = "@odata.type")]
+    odata_type: Option<String>,
+    #[serde(default)]
     child_folder_count: usize,
     #[serde(default)]
     unread_item_count: u32,
     #[serde(default)]
     total_item_count: u32,
+}
+
+#[derive(Deserialize)]
+struct FolderId {
+    id: String,
+}
+
+#[derive(Clone, Default)]
+struct KnownFolders {
+    roles: HashMap<String, String>,
+    excluded: HashSet<String>,
 }
 
 #[derive(Deserialize)]
@@ -134,7 +156,7 @@ pub struct MailClient {
     account: String,
     email: String,
     tokens: Arc<Tokens>,
-    roles: Mutex<HashMap<String, String>>,
+    known_folders: Mutex<Option<KnownFolders>>,
     folder_listing: Mutex<Option<(Instant, FolderListing)>>,
     delta_rows: Mutex<Option<DeltaRows>>,
     writes: AtomicU64,
@@ -275,7 +297,7 @@ impl MailClient {
             account,
             email,
             tokens,
-            roles: Mutex::new(HashMap::new()),
+            known_folders: Mutex::new(None),
             folder_listing: Mutex::new(None),
             delta_rows: Mutex::new(None),
             writes: AtomicU64::new(0),
@@ -310,25 +332,40 @@ impl MailClient {
         }
     }
 
-    fn roles(&self) -> Result<HashMap<String, String>> {
-        let mut roles = self.roles.lock().unwrap();
-        if roles.is_empty() {
-            let mut found = HashMap::new();
-            for (label, folder) in FOLDERS {
-                match self.get::<Folder>(&format!("me/mailFolders/{folder}")) {
-                    Ok(folder) => {
-                        found.insert(folder.id, label.to_string());
-                    }
-                    Err(error) if is_gone(&error) && *label == "ARCHIVE" => {}
-                    Err(error) => return Err(error),
-                }
-            }
-            *roles = found;
+    fn known_folders(&self) -> Result<KnownFolders> {
+        let mut kept = self.known_folders.lock().unwrap();
+        if let Some(known) = &*kept {
+            return Ok(known.clone());
         }
-        Ok(roles.clone())
+        let mut known = KnownFolders::default();
+        for (label, folder) in FOLDERS {
+            match self.get::<FolderId>(&format!("me/mailFolders/{folder}?$select=id")) {
+                Ok(folder) => {
+                    known.roles.insert(folder.id, label.to_string());
+                }
+                Err(error) if is_gone(&error) && *label == "ARCHIVE" => {}
+                Err(error) => return Err(error),
+            }
+        }
+        for name in SKIPPED_FOLDERS {
+            match self.get::<FolderId>(&format!("me/mailFolders/{name}?$select=id")) {
+                Ok(folder) => {
+                    known.excluded.insert(folder.id);
+                }
+                Err(error) if is_gone(&error) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        *kept = Some(known.clone());
+        Ok(known)
+    }
+
+    fn roles(&self) -> Result<HashMap<String, String>> {
+        Ok(self.known_folders()?.roles)
     }
 
     fn folders(&self) -> Result<FolderListing> {
+        let known = self.known_folders()?;
         let mut kept = self.folder_listing.lock().unwrap();
         if let Some((at, folders)) = &*kept
             && at.elapsed() < Duration::from_secs(5)
@@ -341,7 +378,21 @@ impl MailClient {
             .map(|f| (f, String::new()))
             .collect();
         let mut folders = Vec::new();
+        let mut seen = HashSet::new();
         while let Some((folder, prefix)) = pending.pop() {
+            let search_folder = folder
+                .odata_type
+                .as_deref()
+                .is_some_and(|kind| kind.eq_ignore_ascii_case("#microsoft.graph.mailSearchFolder"));
+            if known.excluded.contains(&folder.id)
+                || search_folder
+                || !seen.insert(folder.id.clone())
+            {
+                continue;
+            }
+            if seen.len() > MAX_FOLDERS {
+                bail!("Microsoft Graph folder listing is too large");
+            }
             let name = if prefix.is_empty() {
                 folder.display_name.clone()
             } else {
@@ -361,6 +412,18 @@ impl MailClient {
         }
         *kept = Some((Instant::now(), folders.clone()));
         Ok(folders)
+    }
+
+    fn folder_parent<'a>(&self, name: &'a str) -> Result<(Option<String>, &'a str)> {
+        let Some((parent, leaf)) = name.rsplit_once('/') else {
+            return Ok((None, name));
+        };
+        let id = self
+            .folders()?
+            .into_iter()
+            .find_map(|(folder, path)| (path == parent).then_some(folder.id))
+            .context("The parent folder no longer exists")?;
+        Ok((Some(id), leaf))
     }
 
     fn folder_name(label: &str) -> &str {
@@ -652,7 +715,7 @@ impl Provider for MailClient {
         self.writes.load(Ordering::Relaxed)
     }
     fn forget_rows(&self) {
-        self.roles.lock().unwrap().clear();
+        *self.known_folders.lock().unwrap() = None;
         *self.folder_listing.lock().unwrap() = None;
         *self.delta_rows.lock().unwrap() = None;
     }
@@ -669,6 +732,20 @@ impl Provider for MailClient {
     ) -> Result<(Vec<Summary>, Option<String>)> {
         let roles = self.roles()?;
         let view = view.base();
+        let account_wide = matches!(
+            view,
+            View::AllMail | View::Done | View::Starred | View::Important | View::Search
+        );
+        let visible = if account_wide {
+            Some(
+                self.folders()?
+                    .into_iter()
+                    .map(|(folder, _)| folder.id)
+                    .collect::<HashSet<_>>(),
+            )
+        } else {
+            None
+        };
         let mut skip = 0;
         let path = if let Some(page) = page {
             if page.starts_with('{') {
@@ -744,6 +821,11 @@ impl Provider for MailClient {
             let mut rows: Vec<_> = page
                 .value
                 .into_iter()
+                .filter(|item| {
+                    visible
+                        .as_ref()
+                        .is_none_or(|ids| ids.contains(&item.parent_folder_id))
+                })
                 .map(|item| Self::row(item, &roles, matches!(view, View::Sent | View::Drafts)))
                 .filter(|row| match view {
                     View::Done | View::AllMail | View::Starred | View::Important => {
@@ -1017,19 +1099,44 @@ impl Provider for MailClient {
         true
     }
     fn create_label(&self, name: &str) -> Result<Label> {
+        let (parent, leaf) = self.folder_parent(name)?;
+        let path = parent.map_or_else(
+            || "me/mailFolders".to_string(),
+            |id| format!("me/mailFolders/{}/childFolders", segment(&id)),
+        );
         let folder: Folder = serde_json::from_slice(&self.request(
             "POST",
-            "me/mailFolders",
-            Payload::Json(json!({"displayName": name})),
+            &path,
+            Payload::Json(json!({"displayName": leaf})),
         )?)?;
-        Ok(Label::new(folder.id, folder.display_name))
+        Ok(Label::new(folder.id, name))
     }
     fn rename_label(&self, id: &str, name: &str) -> Result<()> {
-        self.request(
-            "PATCH",
-            &format!("me/mailFolders/{}", segment(id)),
-            Payload::Json(json!({"displayName": name})),
-        )?;
+        let (parent, leaf) = self.folder_parent(name)?;
+        let folder: Folder = self.get(&format!("me/mailFolders/{}", segment(id)))?;
+        let target_parent = match parent {
+            Some(parent) => parent,
+            None => {
+                self.get::<FolderId>("me/mailFolders/msgfolderroot?$select=id")?
+                    .id
+            }
+        };
+        let mut id = id.to_string();
+        if folder.parent_folder_id != target_parent {
+            let moved: FolderId = serde_json::from_slice(&self.request(
+                "POST",
+                &format!("me/mailFolders/{}/move", segment(&id)),
+                Payload::Json(json!({"destinationId": target_parent})),
+            )?)?;
+            id = moved.id;
+        }
+        if folder.display_name != leaf {
+            self.request(
+                "PATCH",
+                &format!("me/mailFolders/{}", segment(&id)),
+                Payload::Json(json!({"displayName": leaf})),
+            )?;
+        }
         Ok(())
     }
     fn delete_label(&self, id: &str) -> Result<()> {
