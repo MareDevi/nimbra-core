@@ -1,8 +1,7 @@
 //! Microsoft accounts (Outlook.com, Hotmail, Live, Microsoft 365): OAuth sign-in in the
 //! browser, the refresh token in the keychain, and fresh access tokens for IMAP and SMTP
-//! (XOAUTH2), and for Microsoft Graph. The mail itself goes through `imap_mail.rs` like any
-//! other account with its own servers, and is sent through Graph (`graph::send_mail`) when
-//! the sign-in allows it, else over SMTP (`smtp.rs`).
+//! (XOAUTH2), and for Microsoft Graph. Graph mail accounts use Graph for reading and
+//! sending. IMAP accounts can also use Graph for sending when their sign-in allows it.
 //!
 //! Everything here is blocking and UI-agnostic; the app calls it from a background thread.
 //!
@@ -57,7 +56,7 @@ const PAGE_SCOPE: &str = "https://outlook.office.com/IMAP.AccessAsUser.All \
 const SEND_SCOPE: &str = "https://graph.microsoft.com/Mail.Send";
 /// Reading mail in Microsoft Graph, for push only (`Config::with_push`): Graph tells the push
 /// server about new mail in the inbox, and the notification shows its sender, subject and
-/// first words (`graph::message_preview`). The mail itself is still read over IMAP.
+/// first words (`graph::message_preview`).
 const MAIL_SCOPE: &str = "https://graph.microsoft.com/Mail.Read";
 const MAIL_WRITE_SCOPE: &str = "https://graph.microsoft.com/Mail.ReadWrite";
 const GRAPH_MAIL_SCOPE: &str = "https://graph.microsoft.com/Mail.ReadWrite \
@@ -65,6 +64,8 @@ const GRAPH_MAIL_SCOPE: &str = "https://graph.microsoft.com/Mail.ReadWrite \
     offline_access openid email profile";
 /// What `AccountRef.oauth` says for an account that signs in here.
 pub const PROVIDER: &str = "microsoft";
+/// A Microsoft account whose mail is accessed through Graph.
+pub const GRAPH_PROVIDER: &str = "microsoft-graph";
 
 const KEYCHAIN_SERVICE: &str = "nimbra";
 const KEYCHAIN_USER: &str = "microsoft-refresh-token";
@@ -584,8 +585,8 @@ impl Tokens {
     }
 
     /// An access token for sending mail through Microsoft Graph (`SEND_SCOPE`).
-    /// `NeedsConsent` when the sign-in does not allow it (only one asked with `with_send`
-    /// does, or a later one of the same account): the mail goes over SMTP then. Blocking
+    /// `NeedsConsent` when the sign-in does not allow it. Both `with_graph_mail` and
+    /// `with_send` ask for it. Blocking
     /// (network when it is renewed).
     pub fn send_token(&self) -> Result<String> {
         self.graph_token_for(&self.send, SEND_SCOPE)

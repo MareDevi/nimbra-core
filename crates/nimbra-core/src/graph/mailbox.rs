@@ -1,0 +1,991 @@
+//! Graph mailbox transport. Each immutable message ID is also its single-message thread ID.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::io::Read;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use anyhow::{Context, Result, anyhow, bail};
+use base64::Engine as _;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::json;
+
+use super::{API, MAX_REQUEST, SendAccess, Unsent, segment, unix_ms};
+use crate::mail::*;
+use crate::microsoft::Tokens;
+
+const FOLDERS: &[(&str, &str)] = &[
+    ("INBOX", "inbox"),
+    ("SENT", "sentitems"),
+    ("DRAFT", "drafts"),
+    ("TRASH", "deleteditems"),
+    ("SPAM", "junkemail"),
+    ("ARCHIVE", "archive"),
+];
+const META: &str = "id,parentFolderId,subject,bodyPreview,from,toRecipients,ccRecipients,receivedDateTime,isRead,isDraft,flag,hasAttachments,importance";
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Folder {
+    id: String,
+    display_name: String,
+    #[serde(default)]
+    child_folder_count: usize,
+    #[serde(default)]
+    unread_item_count: u32,
+    #[serde(default)]
+    total_item_count: u32,
+}
+
+#[derive(Deserialize)]
+struct Page<T> {
+    value: Vec<T>,
+    #[serde(rename = "@odata.nextLink")]
+    next: Option<String>,
+    #[serde(rename = "@odata.deltaLink")]
+    delta: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Address {
+    email_address: Person,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Flag {
+    flag_status: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Item {
+    id: String,
+    parent_folder_id: String,
+    #[serde(default)]
+    subject: String,
+    #[serde(default)]
+    body_preview: String,
+    from: Option<Address>,
+    #[serde(default)]
+    to_recipients: Vec<Address>,
+    #[serde(default)]
+    cc_recipients: Vec<Address>,
+    #[serde(default)]
+    received_date_time: String,
+    #[serde(default)]
+    is_read: bool,
+    #[serde(default)]
+    is_draft: bool,
+    #[serde(default)]
+    flag: Flag,
+    #[serde(default)]
+    has_attachments: bool,
+    #[serde(default)]
+    importance: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeltaItem {
+    id: String,
+    #[serde(default)]
+    is_read: bool,
+    #[serde(default)]
+    received_date_time: String,
+    #[serde(rename = "@removed")]
+    removed: Option<serde_json::Value>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct ListCursor {
+    path: String,
+    skip: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Cursor {
+    folders: BTreeMap<String, String>,
+    at_ms: i64,
+}
+
+pub struct MailClient {
+    account: String,
+    email: String,
+    tokens: Arc<Tokens>,
+    roles: Mutex<HashMap<String, String>>,
+    writes: AtomicU64,
+    clock: crate::listing::CountClock,
+}
+
+fn endpoint(path: &str) -> Result<String> {
+    if path.starts_with("me/") {
+        return Ok(format!("{API}/{path}"));
+    }
+    let url = url::Url::parse(path).context("Invalid Microsoft Graph continuation")?;
+    if url.scheme() != "https"
+        || url.host_str() != Some("graph.microsoft.com")
+        || url.port_or_known_default() != Some(443)
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !url.path().starts_with("/v1.0/")
+        || url.fragment().is_some()
+    {
+        bail!("Invalid Microsoft Graph continuation");
+    }
+    Ok(url.into())
+}
+
+enum Payload<'a> {
+    None,
+    Json(serde_json::Value),
+    Mime(&'a str),
+}
+
+fn request(
+    tokens: &Tokens,
+    account: &str,
+    method: &str,
+    path: &str,
+    payload: Payload<'_>,
+) -> Result<Vec<u8>> {
+    let url = endpoint(path)?;
+    for _ in 0..2 {
+        let token = tokens.mail_write_token()?;
+        let request = crate::http::direct()
+            .request(method, &url)
+            .timeout(std::time::Duration::from_secs(60))
+            .set("Authorization", &format!("Bearer {token}"))
+            .set("Prefer", "IdType=\"ImmutableId\"");
+        let response = match &payload {
+            Payload::None => request.call(),
+            Payload::Json(value) => request.send_json(value.clone()),
+            Payload::Mime(mime) => request
+                .set("Content-Type", "text/plain")
+                .send_bytes(mime.as_bytes()),
+        };
+        match response {
+            Ok(response) if (200..300).contains(&response.status()) => {
+                let mut bytes = Vec::new();
+                response
+                    .into_reader()
+                    .take(100_000_001)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| anyhow!(Offline))?;
+                if bytes.len() > 100_000_000 {
+                    bail!("Microsoft Graph response is too large");
+                }
+                return Ok(bytes);
+            }
+            Ok(_) => bail!("Unexpected Microsoft Graph response"),
+            Err(crate::http::Error::Status(401, _)) => tokens.forget_access(&token),
+            Err(crate::http::Error::Status(404, _)) => {
+                return Err(Answered::gone("That item is no longer in Microsoft Graph.").into());
+            }
+            Err(crate::http::Error::Status(410, _)) => return Err(HistoryExpired.into()),
+            Err(crate::http::Error::Status(429 | 503, _)) => return Err(RateLimited.into()),
+            Err(crate::http::Error::Status(status, _)) => {
+                return Err(Answered {
+                    code: status,
+                    text: format!("Microsoft Graph refused the request ({status})"),
+                    from: None,
+                }
+                .into());
+            }
+            Err(_) => return Err(Offline.into()),
+        }
+    }
+    Err(SignedOut {
+        account: account.into(),
+    }
+    .into())
+}
+
+pub fn check_mail_login(tokens: &Tokens) -> Result<()> {
+    request(
+        tokens,
+        "",
+        "GET",
+        "me/mailFolders/inbox?$select=id",
+        Payload::None,
+    )?;
+    tokens.send_token()?;
+    Ok(())
+}
+
+impl MailClient {
+    pub fn new(account: String, email: String, tokens: Arc<Tokens>) -> Self {
+        Self {
+            account,
+            email,
+            tokens,
+            roles: Mutex::new(HashMap::new()),
+            writes: AtomicU64::new(0),
+            clock: Default::default(),
+        }
+    }
+
+    fn request(&self, method: &str, path: &str, payload: Payload<'_>) -> Result<Vec<u8>> {
+        let answer = request(&self.tokens, &self.account, method, path, payload)?;
+        if method != "GET" {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+        }
+        Ok(answer)
+    }
+
+    fn get<T: DeserializeOwned>(&self, path: &str) -> Result<T> {
+        serde_json::from_slice(&self.request("GET", path, Payload::None)?)
+            .context("Invalid Microsoft Graph response")
+    }
+
+    fn pages<T: DeserializeOwned>(&self, mut path: String) -> Result<Vec<T>> {
+        let mut rows = Vec::new();
+        loop {
+            let page: Page<T> = self.get(&path)?;
+            rows.extend(page.value);
+            match page.next {
+                Some(next) => path = next,
+                None => return Ok(rows),
+            }
+        }
+    }
+
+    fn roles(&self) -> Result<HashMap<String, String>> {
+        let mut roles = self.roles.lock().unwrap();
+        if roles.is_empty() {
+            let mut found = HashMap::new();
+            for (label, folder) in FOLDERS {
+                match self.get::<Folder>(&format!("me/mailFolders/{folder}")) {
+                    Ok(folder) => {
+                        found.insert(folder.id, label.to_string());
+                    }
+                    Err(error) if is_gone(&error) && *label == "ARCHIVE" => {}
+                    Err(error) => return Err(error),
+                }
+            }
+            *roles = found;
+        }
+        Ok(roles.clone())
+    }
+
+    fn folders(&self) -> Result<Vec<(Folder, String)>> {
+        let mut pending: Vec<_> = self
+            .pages::<Folder>("me/mailFolders?$top=100".into())?
+            .into_iter()
+            .map(|f| (f, String::new()))
+            .collect();
+        let mut folders = Vec::new();
+        while let Some((folder, prefix)) = pending.pop() {
+            let name = if prefix.is_empty() {
+                folder.display_name.clone()
+            } else {
+                format!("{prefix}/{}", folder.display_name)
+            };
+            if folder.child_folder_count > 0 {
+                pending.extend(
+                    self.pages::<Folder>(format!(
+                        "me/mailFolders/{}/childFolders?$top=100",
+                        segment(&folder.id)
+                    ))?
+                    .into_iter()
+                    .map(|child| (child, name.clone())),
+                );
+            }
+            folders.push((folder, name));
+        }
+        Ok(folders)
+    }
+
+    fn folder_name(label: &str) -> &str {
+        FOLDERS
+            .iter()
+            .find(|(name, _)| *name == label)
+            .map_or(label, |(_, folder)| folder)
+    }
+
+    fn labels_of(item: &Item, roles: &HashMap<String, String>) -> Vec<String> {
+        let mut labels = vec![
+            roles
+                .get(&item.parent_folder_id)
+                .unwrap_or(&item.parent_folder_id)
+                .clone(),
+        ];
+        if item.is_draft && !labels.iter().any(|l| l == "DRAFT") {
+            labels.push("DRAFT".into());
+        }
+        if !item.is_read {
+            labels.push("UNREAD".into());
+        }
+        if item.flag.flag_status == "flagged" {
+            labels.push("STARRED".into());
+        }
+        if item.importance == "high" {
+            labels.push("IMPORTANT".into());
+        }
+        labels
+    }
+
+    fn row(item: Item, roles: &HashMap<String, String>, recipient: bool) -> Summary {
+        let labels = Self::labels_of(&item, roles);
+        let person = item.from.map(|a| a.email_address).unwrap_or_default();
+        let to: Vec<_> = item
+            .to_recipients
+            .into_iter()
+            .map(|a| a.email_address)
+            .collect();
+        let cc = item
+            .cc_recipients
+            .into_iter()
+            .map(|a| a.email_address)
+            .collect();
+        let named = if recipient {
+            to.first().unwrap_or(&person)
+        } else {
+            &person
+        };
+        let timestamp_ms = unix_ms(&item.received_date_time).unwrap_or_default();
+        Summary {
+            id: item.id,
+            sender: named.label().to_string(),
+            sender_address: named.address.clone(),
+            brand_domain: None,
+            authenticity: Authenticity::Unknown,
+            subject: item.subject,
+            snippet: item.body_preview,
+            timestamp_ms,
+            message_count: 1,
+            unread: !item.is_read && !item.is_draft && !labels.iter().any(|l| l == "SENT"),
+            starred: item.flag.flag_status == "flagged",
+            message_labels: vec![labels.clone()],
+            senders: vec![person.address.to_lowercase()],
+            has_attachments: Some(item.has_attachments),
+            people: vec![Met {
+                from: person,
+                to,
+                cc,
+                timestamp_ms,
+                sent: labels.iter().any(|l| l == "SENT"),
+            }],
+            labels,
+        }
+    }
+
+    fn item(&self, id: &str) -> Result<Item> {
+        let id = thread_of_row(id);
+        self.get(&format!("me/messages/{}?$select={META}", segment(id)))
+    }
+
+    fn raw(&self, id: &str) -> Result<Vec<u8>> {
+        let id = thread_of_row(id);
+        self.request(
+            "GET",
+            &format!("me/messages/{}/$value", segment(id)),
+            Payload::None,
+        )
+    }
+
+    fn keys(&self) -> crate::smime::Keys {
+        crate::smime::Keys::of(&self.account, &self.email)
+    }
+
+    fn outgoing(&self, outgoing: &Outgoing, draft: bool) -> Result<Vec<u8>> {
+        let from = outgoing.from.clone().unwrap_or_else(|| Person {
+            name: String::new(),
+            address: self.email.clone(),
+        });
+        let extra = outgoing
+            .kept
+            .iter()
+            .map(|att| {
+                Ok(OutgoingFile {
+                    name: att.name.clone(),
+                    mime: att.mime.clone(),
+                    bytes: self.download(&att.message_id, &att.attachment_id)?,
+                })
+            })
+            .collect::<Result<Vec<_>>>()?;
+        outgoing.to_rfc822_with_bcc_from(
+            &from,
+            &crate::mail::new_message_id(&from.address)?,
+            draft,
+            &extra,
+            &self.keys(),
+        )
+    }
+
+    fn modify(&self, id: &str, value: serde_json::Value) -> Result<()> {
+        let id = thread_of_row(id);
+        self.request(
+            "PATCH",
+            &format!("me/messages/{}", segment(id)),
+            Payload::Json(value),
+        )?;
+        Ok(())
+    }
+
+    fn move_to(&self, id: &str, label: &str) -> Result<()> {
+        let id = thread_of_row(id);
+        let item = self.item(id)?;
+        let roles = self.roles()?;
+        if item.parent_folder_id == label
+            || roles
+                .get(&item.parent_folder_id)
+                .is_some_and(|l| l == label)
+        {
+            return Ok(());
+        }
+        self.request(
+            "POST",
+            &format!("me/messages/{}/move", segment(id)),
+            Payload::Json(json!({"destinationId": Self::folder_name(label)})),
+        )?;
+        Ok(())
+    }
+
+    fn delta(&self, previous: Option<Cursor>) -> Result<Changes> {
+        let at_ms = chrono::Utc::now().timestamp_millis();
+        let roles = self.roles()?;
+        let folders = self.folders()?;
+        let ids: HashSet<_> = folders
+            .iter()
+            .map(|(folder, _)| folder.id.as_str())
+            .collect();
+        if let Some(previous) = &previous
+            && (previous.folders.len() != ids.len()
+                || previous.folders.keys().any(|id| !ids.contains(id.as_str())))
+        {
+            return Err(HistoryExpired.into());
+        }
+        let mut cursor = Cursor {
+            folders: BTreeMap::new(),
+            at_ms,
+        };
+        let mut changed = HashSet::new();
+        let mut inbox = HashSet::new();
+        let mut elsewhere = HashSet::new();
+        for (folder, _) in folders {
+            let mut path = previous
+                .as_ref()
+                .and_then(|prior| prior.folders.get(&folder.id))
+                .cloned()
+                .unwrap_or_else(|| {
+                    format!(
+                        "me/mailFolders/{}/messages/delta?$select=id,isRead,receivedDateTime",
+                        segment(&folder.id)
+                    )
+                });
+            loop {
+                let page: Page<DeltaItem> = match self.get(&path) {
+                    Err(error) if previous.is_some() && is_gone(&error) => {
+                        return Err(HistoryExpired.into());
+                    }
+                    result => result?,
+                };
+                if let Some(prior) = &previous {
+                    for item in page.value {
+                        if item.removed.is_none()
+                            && !item.is_read
+                            && unix_ms(&item.received_date_time).is_some_and(|ms| ms >= prior.at_ms)
+                        {
+                            match roles.get(&folder.id).map(String::as_str) {
+                                Some("INBOX") => {
+                                    inbox.insert(item.id.clone());
+                                }
+                                None => {
+                                    elsewhere.insert(item.id.clone());
+                                }
+                                _ => {}
+                            }
+                        }
+                        changed.insert(item.id);
+                    }
+                }
+                if let Some(next) = page.next {
+                    path = next;
+                } else {
+                    cursor.folders.insert(
+                        folder.id,
+                        page.delta.context("Graph omitted the delta continuation")?,
+                    );
+                    break;
+                }
+            }
+        }
+        elsewhere.retain(|id| !inbox.contains(id));
+        Ok(Changes {
+            latest: serde_json::to_string(&cursor)?,
+            threads: changed.into_iter().collect(),
+            new_unread_inbox: inbox.into_iter().collect(),
+            new_unread_elsewhere: elsewhere.into_iter().collect(),
+        })
+    }
+}
+
+impl Provider for MailClient {
+    fn profile(&self) -> Result<(String, String)> {
+        Ok((self.email.clone(), self.delta(None)?.latest))
+    }
+    fn profile_photo(&self) -> Result<Photo> {
+        super::my_photo(self.tokens.as_ref())
+    }
+    fn writes(&self) -> u64 {
+        self.writes.load(Ordering::Relaxed)
+    }
+    fn forget_rows(&self) {
+        self.roles.lock().unwrap().clear();
+    }
+    fn keep_rows_in(&self, _: &Arc<crate::store::Store>) {}
+    fn history(&self, start: &str) -> Result<Changes> {
+        self.delta(Some(
+            serde_json::from_str(start).map_err(|_| HistoryExpired)?,
+        ))
+    }
+    fn threads_page(
+        &self,
+        view: View,
+        label_id: Option<&str>,
+        limit: usize,
+        page: Option<&str>,
+    ) -> Result<(Vec<Summary>, Option<String>)> {
+        let roles = self.roles()?;
+        let view = view.base();
+        let mut skip = 0;
+        let path = if let Some(page) = page {
+            if page.starts_with('{') {
+                let cursor: ListCursor = serde_json::from_str(page)?;
+                skip = cursor.skip;
+                cursor.path
+            } else {
+                page.to_string()
+            }
+        } else {
+            let folder = match view {
+                View::Inbox | View::Primary | View::Updates | View::Promotions | View::Social => {
+                    Some("inbox")
+                }
+                View::Sent => Some("sentitems"),
+                View::Drafts => Some("drafts"),
+                View::Trash => Some("deleteditems"),
+                View::Spam => Some("junkemail"),
+                View::Label(_) => label_id,
+                _ => None,
+            };
+            let base = folder.map_or_else(
+                || "me/messages".to_string(),
+                |folder| format!("me/mailFolders/{}/messages", segment(folder)),
+            );
+            let mut query = url::form_urlencoded::Serializer::new(String::new());
+            query
+                .append_pair("$select", META)
+                .append_pair("$top", &limit.clamp(1, 100).to_string());
+            if view == View::Search {
+                let phrase = label_id
+                    .unwrap_or_default()
+                    .split_whitespace()
+                    .filter(|word| !word.eq_ignore_ascii_case(ANYWHERE))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .replace('"', " ");
+                if phrase.trim().is_empty() {
+                    return Ok((Vec::new(), None));
+                }
+                query.append_pair("$search", &format!("\"{phrase}\""));
+            } else {
+                query.append_pair("$orderby", "receivedDateTime desc");
+                let extra = match view {
+                    View::Starred => Some("flag/flagStatus eq 'flagged'"),
+                    View::Important => Some("importance eq 'high'"),
+                    _ => None,
+                };
+                if let Some(extra) = extra {
+                    query.append_pair(
+                        "$filter",
+                        &format!("receivedDateTime ge 1900-01-01T00:00:00Z and {extra}"),
+                    );
+                }
+            }
+            format!("{base}?{}", query.finish())
+        };
+        let mut path = path;
+        loop {
+            let page: Page<Item> = match self.get(&path) {
+                Ok(page) => page,
+                Err(error)
+                    if matches!(view, View::Label(_))
+                        && (is_gone(&error)
+                            || error
+                                .downcast_ref::<Answered>()
+                                .is_some_and(|e| e.code == 400)) =>
+                {
+                    return Ok((Vec::new(), None));
+                }
+                Err(error) => return Err(error),
+            };
+            let mut rows: Vec<_> = page
+                .value
+                .into_iter()
+                .map(|item| Self::row(item, &roles, matches!(view, View::Sent | View::Drafts)))
+                .filter(|row| match view {
+                    View::Done | View::AllMail | View::Starred | View::Important => {
+                        view.takes(row, label_id)
+                    }
+                    View::Search => {
+                        label_id.is_some_and(searches_anywhere)
+                            || Bin::of_labels(&row.labels).is_none()
+                    }
+                    _ => true,
+                })
+                .collect();
+            let skipped = skip.min(rows.len());
+            rows.drain(..skipped);
+            if rows.len() > limit {
+                rows.truncate(limit);
+                let cursor = ListCursor {
+                    path,
+                    skip: skipped + limit,
+                };
+                return Ok((rows, Some(serde_json::to_string(&cursor)?)));
+            }
+            match page.next {
+                Some(next) if rows.is_empty() => {
+                    path = next;
+                    skip = 0;
+                }
+                next => return Ok((rows, next)),
+            }
+        }
+    }
+    fn lists_messages(&self) -> bool {
+        true
+    }
+    fn messages_page(
+        &self,
+        view: View,
+        label_id: Option<&str>,
+        limit: usize,
+        page: Option<&str>,
+    ) -> Result<(Vec<Summary>, Option<String>)> {
+        let (mut rows, next) = self.threads_page(view, label_id, limit, page)?;
+        for row in &mut rows {
+            row.id = message_row_id(&row.id, &row.id);
+        }
+        Ok((rows, next))
+    }
+    fn message_rows(
+        &self,
+        threads: &[String],
+        recipient: bool,
+    ) -> Result<Vec<Option<Vec<Summary>>>> {
+        self.summaries(threads, recipient).map(|rows| {
+            rows.into_iter()
+                .map(|row| {
+                    row.map(|mut row| {
+                        row.id = message_row_id(&row.id, &row.id);
+                        vec![row]
+                    })
+                })
+                .collect()
+        })
+    }
+    fn people_page(&self, sent: bool, page: Option<&str>) -> Result<(Vec<Met>, Option<String>)> {
+        let (rows, next) =
+            self.threads_page(if sent { View::Sent } else { View::Inbox }, None, 100, page)?;
+        Ok((rows.into_iter().flat_map(|row| row.people).collect(), next))
+    }
+    fn page_after(
+        &self,
+        view: View,
+        label_id: Option<&str>,
+        count: usize,
+    ) -> Result<Option<String>> {
+        let mut page = None;
+        let mut left = count;
+        while left > 0 {
+            let (rows, next) = self.threads_page(view, label_id, left.min(100), page.as_deref())?;
+            left = left.saturating_sub(rows.len());
+            page = next;
+            if page.is_none() {
+                break;
+            }
+        }
+        Ok(page)
+    }
+    fn summary(&self, id: &str, recipient: bool) -> Result<Summary> {
+        Ok(Self::row(self.item(id)?, &self.roles()?, recipient))
+    }
+    fn thread(&self, id: &str) -> Result<Vec<Message>> {
+        let id = thread_of_row(id);
+        let item = self.item(id)?;
+        let labels = Self::labels_of(&item, &self.roles()?);
+        let raw = self.raw(id)?;
+        let mut message = crate::mime::message(
+            &raw,
+            id,
+            &Receiver::Imap(crate::microsoft::IMAP_HOST.into()),
+            &self.keys(),
+        )
+        .context("Microsoft Graph returned an unreadable message")?;
+        message.own_copy = labels
+            .iter()
+            .any(|label| matches!(label.as_str(), "SENT" | "DRAFT"));
+        message.unread = !item.is_read && !message.own_copy;
+        message.bin = Bin::of_labels(&labels);
+        Ok(vec![message])
+    }
+    fn download(&self, message_id: &str, attachment_id: &str) -> Result<Vec<u8>> {
+        let raw = self.raw(message_id)?;
+        if attachment_id == ORIGINAL {
+            return Ok(raw);
+        }
+        crate::mime::attachment(&raw, attachment_id, &self.keys())
+            .context("That attachment is no longer in the message")
+    }
+    fn change(&self, id: &str, change: Change) -> Result<()> {
+        match change {
+            Change::Archive => self.move_to(id, "ARCHIVE"),
+            Change::Unarchive | Change::Untrash | Change::NotSpam => self.move_to(id, "INBOX"),
+            Change::Trash => self.move_to(id, "TRASH"),
+            Change::Spam => self.move_to(id, "SPAM"),
+            Change::MarkRead | Change::MarkUnread => self.modify(id, json!({"isRead": change == Change::MarkRead})),
+            Change::Star | Change::Unstar => self.modify(id, json!({"flag": {"flagStatus": if change == Change::Star { "flagged" } else { "notFlagged" }}})),
+        }
+    }
+    fn draft_for_thread(&self, thread_id: &str) -> Result<Draft> {
+        self.draft(thread_id)
+    }
+    fn draft(&self, id: &str) -> Result<Draft> {
+        let item = self.item(id)?;
+        if !item.is_draft {
+            return Err(DraftGone.into());
+        }
+        crate::mime::draft(&self.raw(id)?, id, id, id, &self.keys())
+            .context("Microsoft Graph returned an unreadable draft")
+    }
+    fn save_draft(&self, id: Option<&str>, outgoing: &Outgoing) -> Result<SavedDraft> {
+        if let Some(id) = id
+            && !self.item(id)?.is_draft
+        {
+            return Err(DraftGone.into());
+        }
+        let bytes = self.outgoing(outgoing, true)?;
+        let mime = super::STANDARD.encode(bytes);
+        if mime.len() > MAX_REQUEST {
+            bail!("This draft is too large for Microsoft Graph");
+        }
+        let created: Item =
+            serde_json::from_slice(&self.request("POST", "me/messages", Payload::Mime(&mime))?)?;
+        if !created.is_draft || created.id.is_empty() {
+            bail!("Microsoft Graph did not return a saved draft");
+        }
+        if let Some(id) = id
+            && let Err(error) = self.delete_draft(id)
+            && !is_gone(&error)
+        {
+            // If the old draft demonstrably survived, try to undo the replacement.
+            // If its deletion outcome is unknown, retain the new draft.
+            if self.item(id).is_ok_and(|old| old.is_draft) && self.delete_draft(&created.id).is_ok()
+            {
+                return Err(error);
+            }
+        }
+        Ok(SavedDraft {
+            id: created.id.clone(),
+            message_id: created.id.clone(),
+            thread_id: created.id,
+        })
+    }
+    fn send_draft(&self, id: &str, outgoing: &Outgoing) -> Result<()> {
+        self.send_message(outgoing)?;
+        crate::mail::delivered();
+        let _ = self.delete_draft(id);
+        Ok(())
+    }
+    fn keep_as_draft(&self, id: Option<&str>, outgoing: &Outgoing) -> Result<SavedDraft> {
+        match self.save_draft(id, outgoing) {
+            Err(error) if error.is::<DraftGone>() || is_gone(&error) => {
+                self.save_draft(None, outgoing)
+            }
+            result => result,
+        }
+    }
+    fn send_saved_draft(&self, id: &str) -> Result<()> {
+        if !self.item(id).map_err(before_sending)?.is_draft {
+            return Err(DraftGone.into());
+        }
+        let result = super::call(
+            &SendAccess(&self.tokens),
+            "POST",
+            &format!("me/messages/{}/send", segment(id)),
+            super::Body::SubmitDraft,
+            None,
+        );
+        match result {
+            Ok(super::Answer::Body(_)) => {
+                crate::mail::delivered();
+                self.writes.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Ok(super::Answer::Gone) => Err(DraftGone.into()),
+            Ok(super::Answer::Refused(401, _)) => Err(SignedOut {
+                account: self.account.clone(),
+            }
+            .into()),
+            Ok(super::Answer::Refused(status, code)) => {
+                Err(before_sending(super::refused(status, &code)))
+            }
+            Err(error) if error.is::<crate::push::NeedsSignIn>() => Err(SignedOut {
+                account: self.account.clone(),
+            }
+            .into()),
+            Err(error) => Err(error),
+        }
+    }
+    fn delete_draft(&self, id: &str) -> Result<()> {
+        if !self.item(id)?.is_draft {
+            return Err(DraftGone.into());
+        }
+        self.delete_thread(id)
+    }
+    fn send_message(&self, outgoing: &Outgoing) -> Result<()> {
+        outgoing.recipients().map_err(before_sending)?;
+        self.send_raw(&self.outgoing(outgoing, false).map_err(before_sending)?)
+    }
+    fn delete_thread(&self, id: &str) -> Result<()> {
+        let id = thread_of_row(id);
+        self.request(
+            "POST",
+            &format!("me/messages/{}/permanentDelete", segment(id)),
+            Payload::None,
+        )?;
+        Ok(())
+    }
+    fn labels(&self) -> Result<Vec<Label>> {
+        let roles = self.roles()?;
+        let mut labels: Vec<_> = self
+            .folders()?
+            .into_iter()
+            .filter(|(folder, _)| !roles.contains_key(&folder.id))
+            .map(|(folder, name)| Label::new(folder.id, name))
+            .collect();
+        labels.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(labels)
+    }
+    fn folders_only(&self) -> bool {
+        true
+    }
+    fn create_label(&self, name: &str) -> Result<Label> {
+        let folder: Folder = serde_json::from_slice(&self.request(
+            "POST",
+            "me/mailFolders",
+            Payload::Json(json!({"displayName": name})),
+        )?)?;
+        Ok(Label::new(folder.id, folder.display_name))
+    }
+    fn rename_label(&self, id: &str, name: &str) -> Result<()> {
+        self.request(
+            "PATCH",
+            &format!("me/mailFolders/{}", segment(id)),
+            Payload::Json(json!({"displayName": name})),
+        )?;
+        Ok(())
+    }
+    fn delete_label(&self, id: &str) -> Result<()> {
+        self.request(
+            "DELETE",
+            &format!("me/mailFolders/{}", segment(id)),
+            Payload::None,
+        )?;
+        Ok(())
+    }
+    fn add_label(&self, id: &str, label_id: &str) -> Result<()> {
+        self.move_to(id, label_id)
+    }
+    fn remove_label(&self, id: &str, label_id: &str) -> Result<()> {
+        let item = self.item(id)?;
+        if Self::labels_of(&item, &self.roles()?)
+            .iter()
+            .any(|label| label == label_id)
+        {
+            self.move_to(id, "ARCHIVE")?;
+        }
+        Ok(())
+    }
+    fn relabel(&self, id: &str, add: &[&str], remove: &[&str]) -> Result<()> {
+        for (label, on) in add
+            .iter()
+            .map(|l| (*l, true))
+            .chain(remove.iter().map(|l| (*l, false)))
+        {
+            match label {
+                "UNREAD" => self.change(
+                    id,
+                    if on {
+                        Change::MarkUnread
+                    } else {
+                        Change::MarkRead
+                    },
+                )?,
+                "STARRED" => self.change(id, if on { Change::Star } else { Change::Unstar })?,
+                _ if on => self.move_to(id, label)?,
+                _ if add.is_empty() => self.remove_label(id, label)?,
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+    fn counts(&self, label_ids: &[String]) -> HashMap<String, (u32, u32)> {
+        let Ok(roles) = self.roles() else {
+            return HashMap::new();
+        };
+        let Ok(folders) = self.folders() else {
+            return HashMap::new();
+        };
+        let counts: HashMap<_, _> = folders
+            .into_iter()
+            .filter_map(|(folder, _)| {
+                let id = roles.get(&folder.id).unwrap_or(&folder.id);
+                label_ids.contains(id).then(|| {
+                    (
+                        id.clone(),
+                        (folder.unread_item_count, folder.total_item_count),
+                    )
+                })
+            })
+            .collect();
+        self.clock.counted(label_ids);
+        counts
+    }
+    fn count_clock(&self) -> Option<&crate::listing::CountClock> {
+        Some(&self.clock)
+    }
+    fn unread_elsewhere(&self) -> Result<u32> {
+        let roles = self.roles()?;
+        Ok(self
+            .folders()?
+            .into_iter()
+            .filter(|(folder, _)| !roles.contains_key(&folder.id))
+            .map(|(folder, _)| folder.unread_item_count)
+            .sum())
+    }
+}
+
+impl MailClient {
+    fn send_raw(&self, raw: &[u8]) -> Result<()> {
+        match super::send_mail(&SendAccess(&self.tokens), raw, None)? {
+            Ok(()) => {
+                crate::mail::delivered();
+                self.writes.fetch_add(1, Ordering::Relaxed);
+                Ok(())
+            }
+            Err(Unsent::NotAllowed) => Err(SignedOut {
+                account: self.account.clone(),
+            }
+            .into()),
+            Err(Unsent::TooLarge) => Err(before_sending(anyhow!(
+                "This message is too large for Microsoft Graph"
+            ))),
+            Err(Unsent::Refused(error)) => Err(before_sending(error)),
+        }
+    }
+}
