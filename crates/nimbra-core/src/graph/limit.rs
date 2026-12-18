@@ -79,14 +79,16 @@ impl Limit {
                     Busy.into()
                 });
             }
-            if state
-                .last_limit
-                .is_some_and(|last| now.duration_since(last) >= RECOVERY)
-                && now >= state.blocked_until
-            {
-                state.interval = INTERVAL;
-                state.last_limit = None;
-                state.strikes = 0;
+            if state.last_limit.is_some_and(|last| {
+                now.saturating_duration_since(last.max(state.blocked_until)) >= RECOVERY
+            }) {
+                state.interval = (state.interval / 2).max(INTERVAL);
+                if state.interval == INTERVAL {
+                    state.last_limit = None;
+                    state.strikes = 0;
+                } else {
+                    state.last_limit = Some(now);
+                }
             }
             let higher_waiting = state.waiting[rank + 1..].iter().any(|n| *n != 0);
             let capacity = if background { 2 } else { 3 };
