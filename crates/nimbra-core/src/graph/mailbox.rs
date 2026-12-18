@@ -496,12 +496,12 @@ impl MailClient {
         let timestamp_ms = unix_ms(&item.received_date_time).unwrap_or_default();
         Summary {
             id: item.id,
-            sender: named.label().to_string(),
+            sender: one_line(named.label()),
             sender_address: named.address.clone(),
             brand_domain: None,
             authenticity: Authenticity::Unknown,
-            subject: item.subject,
-            snippet: item.body_preview,
+            subject: one_line(&item.subject),
+            snippet: one_line(&item.body_preview),
             timestamp_ms,
             message_count: 1,
             unread: !item.is_read && !item.is_draft && !labels.iter().any(|l| l == "SENT"),
