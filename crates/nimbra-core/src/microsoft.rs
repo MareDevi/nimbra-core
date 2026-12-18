@@ -445,6 +445,10 @@ impl Tokens {
         self
     }
 
+    pub(crate) fn account_id(&self) -> &str {
+        &self.account
+    }
+
     /// The deadline renewals and Graph requests keep to (`with_deadline`).
     pub fn deadline(&self) -> Option<Instant> {
         self.deadline

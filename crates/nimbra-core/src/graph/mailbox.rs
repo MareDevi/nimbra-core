@@ -151,8 +151,10 @@ fn request(
     payload: Payload<'_>,
 ) -> Result<Vec<u8>> {
     let url = endpoint(path)?;
+    let limit = super::limit::Limit::of(account);
     for _ in 0..2 {
         let token = tokens.mail_write_token()?;
+        let _permit = limit.acquire(tokens.deadline())?;
         let request = crate::http::direct()
             .request(method, &url)
             .timeout(std::time::Duration::from_secs(60))
@@ -184,7 +186,13 @@ fn request(
                 return Err(Answered::gone("That item is no longer in Microsoft Graph.").into());
             }
             Err(crate::http::Error::Status(410, _)) => return Err(HistoryExpired.into()),
-            Err(crate::http::Error::Status(429 | 503, _)) => return Err(RateLimited.into()),
+            Err(crate::http::Error::Status(status, response))
+                if status == 429 || (status == 503 && response.header("Retry-After").is_some()) =>
+            {
+                limit.slow_down(status, response.header("Retry-After"));
+                return Err(RateLimited.into());
+            }
+            Err(crate::http::Error::Status(503, _)) => return Err(Offline.into()),
             Err(crate::http::Error::Status(status, _)) => {
                 return Err(Answered {
                     code: status,

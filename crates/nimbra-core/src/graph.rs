@@ -58,6 +58,9 @@ pub trait Bearer {
     fn token(&self) -> Result<Option<String>>;
     /// Graph refused `token`: the next one asked for is new.
     fn refused(&self, token: &str);
+    fn account_id(&self) -> Option<&str> {
+        None
+    }
 }
 
 /// A token from the sign-in, `None` when it does not allow what it is for.
@@ -76,6 +79,10 @@ impl Bearer for crate::microsoft::Tokens {
 
     fn refused(&self, token: &str) {
         self.forget_access(token);
+    }
+
+    fn account_id(&self) -> Option<&str> {
+        Some(self.account_id())
     }
 }
 
@@ -114,6 +121,10 @@ impl Bearer for MailAccess<'_> {
     fn refused(&self, token: &str) {
         self.0.forget_access(token);
     }
+
+    fn account_id(&self) -> Option<&str> {
+        Some(self.0.account_id())
+    }
 }
 
 /// The account's sign-in, as a `Bearer` for sending mail (`Tokens::send_token`): `None`
@@ -127,6 +138,10 @@ impl Bearer for SendAccess<'_> {
 
     fn refused(&self, token: &str) {
         self.0.forget_access(token);
+    }
+
+    fn account_id(&self) -> Option<&str> {
+        Some(self.0.account_id())
     }
 }
 
@@ -168,6 +183,7 @@ fn call(
     deadline: Option<Instant>,
 ) -> Result<Answer> {
     let url = format!("{API}/{path}");
+    let limit = access.account_id().map(limit::Limit::of);
     let sending = matches!(body, Body::Message(_) | Body::SubmitDraft);
     // Graph failing once a message may have reached it does not say it was not sent.
     let unsure = |error: anyhow::Error| {
@@ -181,6 +197,10 @@ fn call(
         let Some(token) = access.token()? else {
             return Err(crate::push::NeedsSignIn.into());
         };
+        let _permit = limit
+            .as_ref()
+            .map(|limit| limit.acquire(deadline))
+            .transpose()?;
         let longest = if sending { SEND_TIMEOUT } else { TIMEOUT };
         let request = crate::http::direct()
             .request(method, &url)
@@ -223,8 +243,15 @@ fn call(
             // endpoint says the sign-in lacks a permission (`NeedsSignIn` above).
             Err(crate::http::Error::Status(404, _)) => return Ok(Answer::Gone),
             // Throttled: Graph did nothing with it.
-            Err(crate::http::Error::Status(429, _)) => return Err(RateLimited.into()),
-            Err(crate::http::Error::Status(503, _)) if !sending => return Err(RateLimited.into()),
+            Err(crate::http::Error::Status(status, response))
+                if status == 429 || (status == 503 && response.header("Retry-After").is_some()) =>
+            {
+                if let Some(limit) = &limit {
+                    limit.slow_down(status, response.header("Retry-After"));
+                }
+                return Err(RateLimited.into());
+            }
+            Err(crate::http::Error::Status(503, _)) if !sending => return Err(Offline.into()),
             Err(crate::http::Error::Status(status, response))
                 if status >= 500 || (sending && status == 408) =>
             {
@@ -929,5 +956,6 @@ mod tests {
     }
 }
 
+mod limit;
 mod mailbox;
 pub use mailbox::{MailClient, check_mail_login};
