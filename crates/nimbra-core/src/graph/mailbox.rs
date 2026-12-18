@@ -115,7 +115,7 @@ struct Item {
 struct DeltaItem {
     id: String,
     #[serde(default)]
-    is_read: bool,
+    is_read: Option<bool>,
     #[serde(default)]
     received_date_time: String,
     #[serde(rename = "@removed")]
@@ -148,8 +148,26 @@ type FolderListing = Vec<(Folder, String)>;
 
 struct DeltaRows {
     owner: std::thread::ThreadId,
+    writes: u64,
     at: Instant,
     items: HashMap<String, Item>,
+}
+
+const BIN_ORIGINS: &str = "graph-bin-origins";
+
+#[derive(Default)]
+struct BinOrigins {
+    folders: HashMap<String, String>,
+    store: Option<Arc<crate::store::Store>>,
+}
+
+impl BinOrigins {
+    fn save(&self) -> Result<()> {
+        if let Some(store) = &self.store {
+            store.save(BIN_ORIGINS, &self.folders)?;
+        }
+        Ok(())
+    }
 }
 
 pub struct MailClient {
@@ -159,6 +177,7 @@ pub struct MailClient {
     known_folders: Mutex<Option<KnownFolders>>,
     folder_listing: Mutex<Option<(Instant, FolderListing)>>,
     delta_rows: Mutex<Option<DeltaRows>>,
+    bin_origins: Mutex<BinOrigins>,
     writes: AtomicU64,
     clock: crate::listing::CountClock,
 }
@@ -300,6 +319,7 @@ impl MailClient {
             known_folders: Mutex::new(None),
             folder_listing: Mutex::new(None),
             delta_rows: Mutex::new(None),
+            bin_origins: Mutex::new(BinOrigins::default()),
             writes: AtomicU64::new(0),
             clock: Default::default(),
         }
@@ -443,7 +463,7 @@ impl MailClient {
         if item.is_draft && !labels.iter().any(|l| l == "DRAFT") {
             labels.push("DRAFT".into());
         }
-        if !item.is_read {
+        if !item.is_read && !item.is_draft && !labels.iter().any(|label| label == "SENT") {
             labels.push("UNREAD".into());
         }
         if item.flag.flag_status == "flagged" {
@@ -557,23 +577,57 @@ impl MailClient {
         let id = thread_of_row(id);
         let item = self.item(id)?;
         let roles = self.roles()?;
-        if item.parent_folder_id == label
+        let destination = roles.get(label).map_or(label, String::as_str);
+        let to_bin = matches!(destination, "TRASH" | "SPAM");
+        let from_bin = roles
+            .get(&item.parent_folder_id)
+            .is_some_and(|role| matches!(role.as_str(), "TRASH" | "SPAM"));
+        let already_there = item.parent_folder_id == label
             || roles
                 .get(&item.parent_folder_id)
-                .is_some_and(|l| l == label)
-        {
-            return Ok(());
+                .is_some_and(|role| role == destination);
+        if !already_there {
+            if to_bin && !from_bin {
+                let mut origins = self.bin_origins.lock().unwrap();
+                origins
+                    .folders
+                    .insert(id.to_string(), item.parent_folder_id);
+                origins.save()?;
+            }
+            self.request(
+                "POST",
+                &format!("me/messages/{}/move", segment(id)),
+                Payload::Json(json!({"destinationId": Self::folder_name(label)})),
+            )?;
         }
-        self.request(
-            "POST",
-            &format!("me/messages/{}/move", segment(id)),
-            Payload::Json(json!({"destinationId": Self::folder_name(label)})),
-        )?;
+        if !to_bin {
+            let mut origins = self.bin_origins.lock().unwrap();
+            if origins.folders.remove(id).is_some() {
+                let _ = origins.save();
+            }
+        }
         Ok(())
+    }
+
+    fn restore_bin(&self, id: &str) -> Result<()> {
+        let id = thread_of_row(id);
+        let original = self.bin_origins.lock().unwrap().folders.get(id).cloned();
+        let destination = if let Some(original) = original
+            && self
+                .folders()?
+                .iter()
+                .any(|(folder, _)| folder.id == original)
+        {
+            original
+        } else {
+            "INBOX".to_string()
+        };
+        self.move_to(id, &destination)
     }
 
     fn delta(&self, mut cursor: Cursor) -> Result<Changes> {
         let at_ms = chrono::Utc::now().timestamp_millis();
+        let writes = self.writes();
         let roles = self.roles()?;
         let mut folders = self.folders()?;
         folders.sort_by(|(a, _), (b, _)| {
@@ -645,7 +699,7 @@ impl MailClient {
                 let item: DeltaItem =
                     serde_json::from_value(value.clone()).context("Invalid Graph delta message")?;
                 if item.removed.is_none()
-                    && !item.is_read
+                    && item.is_read == Some(false)
                     && unix_ms(&item.received_date_time).is_some_and(|ms| ms >= progress.since_ms)
                 {
                     match roles.get(&folder.id).map(String::as_str) {
@@ -661,7 +715,9 @@ impl MailClient {
                 if !changed.insert(item.id.clone()) || item.removed.is_some() {
                     uncertain.insert(item.id.clone());
                     items.remove(&item.id);
-                } else if let Ok(full) = serde_json::from_value::<Item>(value) {
+                } else if META.split(',').all(|field| value.get(field).is_some())
+                    && let Ok(full) = serde_json::from_value::<Item>(value)
+                {
                     items.insert(item.id, full);
                 }
             }
@@ -685,9 +741,13 @@ impl MailClient {
         items.retain(|id, _| !uncertain.contains(id));
         *self.delta_rows.lock().unwrap() = Some(DeltaRows {
             owner: std::thread::current().id(),
+            writes,
             at: Instant::now(),
             items,
         });
+        if !changed.is_empty() {
+            *self.folder_listing.lock().unwrap() = None;
+        }
         Ok(Changes {
             latest: serde_json::to_string(&cursor)?,
             threads: changed.into_iter().collect(),
@@ -719,7 +779,15 @@ impl Provider for MailClient {
         *self.folder_listing.lock().unwrap() = None;
         *self.delta_rows.lock().unwrap() = None;
     }
-    fn keep_rows_in(&self, _: &Arc<crate::store::Store>) {}
+    fn keep_rows_in(&self, store: &Arc<crate::store::Store>) {
+        let mut origins = self.bin_origins.lock().unwrap();
+        if origins.store.is_none() {
+            let mut folders: HashMap<String, String> = store.load(BIN_ORIGINS).unwrap_or_default();
+            folders.extend(std::mem::take(&mut origins.folders));
+            origins.folders = folders;
+            origins.store = Some(store.clone());
+        }
+    }
     fn history(&self, start: &str) -> Result<Changes> {
         self.delta(serde_json::from_str(start).map_err(|_| HistoryExpired)?)
     }
@@ -732,6 +800,14 @@ impl Provider for MailClient {
     ) -> Result<(Vec<Summary>, Option<String>)> {
         let roles = self.roles()?;
         let view = view.base();
+        if let View::Label(_) = view
+            && !self
+                .folders()?
+                .iter()
+                .any(|(folder, _)| Some(folder.id.as_str()) == label_id)
+        {
+            return Ok((Vec::new(), None));
+        }
         let account_wide = matches!(
             view,
             View::AllMail | View::Done | View::Starred | View::Important | View::Search
@@ -926,6 +1002,7 @@ impl Provider for MailClient {
                     .as_ref()
                     .filter(|rows| {
                         rows.owner == std::thread::current().id()
+                            && rows.writes == self.writes()
                             && rows.at.elapsed() < Duration::from_secs(60)
                     })
                     .and_then(|rows| rows.items.get(id))
@@ -968,7 +1045,8 @@ impl Provider for MailClient {
     fn change(&self, id: &str, change: Change) -> Result<()> {
         match change {
             Change::Archive => self.move_to(id, "ARCHIVE"),
-            Change::Unarchive | Change::Untrash | Change::NotSpam => self.move_to(id, "INBOX"),
+            Change::Unarchive => self.move_to(id, "INBOX"),
+            Change::Untrash | Change::NotSpam => self.restore_bin(id),
             Change::Trash => self.move_to(id, "TRASH"),
             Change::Spam => self.move_to(id, "SPAM"),
             Change::MarkRead | Change::MarkUnread => self.modify(id, json!({"isRead": change == Change::MarkRead})),
@@ -1082,6 +1160,10 @@ impl Provider for MailClient {
             &format!("me/messages/{}/permanentDelete", segment(id)),
             Payload::None,
         )?;
+        let mut origins = self.bin_origins.lock().unwrap();
+        if origins.folders.remove(id).is_some() {
+            let _ = origins.save();
+        }
         Ok(())
     }
     fn labels(&self) -> Result<Vec<Label>> {
@@ -1148,37 +1230,58 @@ impl Provider for MailClient {
         Ok(())
     }
     fn add_label(&self, id: &str, label_id: &str) -> Result<()> {
-        self.move_to(id, label_id)
+        self.relabel(id, &[label_id], &[])
     }
     fn remove_label(&self, id: &str, label_id: &str) -> Result<()> {
-        let item = self.item(id)?;
-        if Self::labels_of(&item, &self.roles()?)
-            .iter()
-            .any(|label| label == label_id)
-        {
-            self.move_to(id, "ARCHIVE")?;
-        }
-        Ok(())
+        self.relabel(id, &[], &[label_id])
     }
     fn relabel(&self, id: &str, add: &[&str], remove: &[&str]) -> Result<()> {
+        let mut destination = None;
+        let mut patch = serde_json::Map::new();
+        let mut removed_folders = Vec::new();
         for (label, on) in add
             .iter()
-            .map(|l| (*l, true))
-            .chain(remove.iter().map(|l| (*l, false)))
+            .map(|label| (*label, true))
+            .chain(remove.iter().map(|label| (*label, false)))
         {
             match label {
-                "UNREAD" => self.change(
-                    id,
-                    if on {
-                        Change::MarkUnread
-                    } else {
-                        Change::MarkRead
-                    },
-                )?,
-                "STARRED" => self.change(id, if on { Change::Star } else { Change::Unstar })?,
-                _ if on => self.move_to(id, label)?,
-                _ if add.is_empty() => self.remove_label(id, label)?,
-                _ => {}
+                "UNREAD" => {
+                    patch.insert("isRead".into(), json!(!on));
+                }
+                "STARRED" => {
+                    patch.insert(
+                        "flag".into(),
+                        json!({"flagStatus": if on { "flagged" } else { "notFlagged" }}),
+                    );
+                }
+                "IMPORTANT" => {
+                    patch.insert(
+                        "importance".into(),
+                        json!(if on { "high" } else { "normal" }),
+                    );
+                }
+                _ if on => {
+                    if destination.replace(label).is_some() {
+                        bail!("Microsoft Graph messages can only be in one folder");
+                    }
+                }
+                _ => removed_folders.push(label),
+            }
+        }
+        if !patch.is_empty() {
+            self.modify(id, serde_json::Value::Object(patch))?;
+        }
+        if let Some(destination) = destination {
+            return self.move_to(id, destination);
+        }
+        if !removed_folders.is_empty() {
+            let item = self.item(id)?;
+            let labels = Self::labels_of(&item, &self.roles()?);
+            if removed_folders
+                .iter()
+                .any(|label| labels.iter().any(|current| current == label))
+            {
+                self.move_to(id, "ARCHIVE")?;
             }
         }
         Ok(())
