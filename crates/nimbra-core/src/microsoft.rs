@@ -59,6 +59,10 @@ const SEND_SCOPE: &str = "https://graph.microsoft.com/Mail.Send";
 /// server about new mail in the inbox, and the notification shows its sender, subject and
 /// first words (`graph::message_preview`). The mail itself is still read over IMAP.
 const MAIL_SCOPE: &str = "https://graph.microsoft.com/Mail.Read";
+const MAIL_WRITE_SCOPE: &str = "https://graph.microsoft.com/Mail.ReadWrite";
+const GRAPH_MAIL_SCOPE: &str = "https://graph.microsoft.com/Mail.ReadWrite \
+    https://graph.microsoft.com/Mail.Send https://graph.microsoft.com/User.Read \
+    offline_access openid email profile";
 /// What `AccountRef.oauth` says for an account that signs in here.
 pub const PROVIDER: &str = "microsoft";
 
@@ -90,6 +94,7 @@ pub struct Config {
     push: bool,
     /// The sign-in page also asks for `SEND_SCOPE` (`with_send`).
     send: bool,
+    graph_mail: bool,
 }
 
 impl Config {
@@ -116,6 +121,7 @@ impl Config {
             client_id: client_id.to_ascii_lowercase(),
             push: false,
             send: false,
+            graph_mail: false,
         })
     }
 
@@ -133,8 +139,17 @@ impl Config {
         self
     }
 
+    /// Use Graph for the account's own mailbox, including sending.
+    pub fn with_graph_mail(mut self) -> Self {
+        self.graph_mail = true;
+        self
+    }
+
     /// What the sign-in page asks the user to allow.
     fn page_scope(&self) -> String {
+        if self.graph_mail {
+            return GRAPH_MAIL_SCOPE.to_string();
+        }
         let mut scope = PAGE_SCOPE.to_string();
         for (asked, more) in [(self.push, MAIL_SCOPE), (self.send, SEND_SCOPE)] {
             if asked {
@@ -402,6 +417,7 @@ pub struct Tokens {
     mail: Mutex<Option<(String, SystemTime)>>,
     /// The same for sending mail through Graph (`SEND_SCOPE`).
     send: Mutex<Option<(String, SystemTime)>>,
+    mail_write: Mutex<Option<(String, SystemTime)>>,
     /// No renewal goes on past this (`with_deadline`): the notification extension's time.
     deadline: Option<Instant>,
 }
@@ -416,6 +432,7 @@ impl Tokens {
             graph: Mutex::new(None),
             mail: Mutex::new(None),
             send: Mutex::new(None),
+            mail_write: Mutex::new(None),
             deadline: None,
         }
     }
@@ -547,6 +564,25 @@ impl Tokens {
         self.graph_token_for(&self.mail, MAIL_SCOPE)
     }
 
+    pub fn uses_graph(&self) -> bool {
+        self.config.graph_mail
+    }
+
+    /// Primary mail access. Missing consent requires signing in again.
+    pub fn mail_write_token(&self) -> Result<String> {
+        self.graph_token_for(&self.mail_write, MAIL_WRITE_SCOPE)
+            .map_err(|error| {
+                if error.is::<NeedsConsent>() {
+                    SignedOut {
+                        account: self.account.clone(),
+                    }
+                    .into()
+                } else {
+                    error
+                }
+            })
+    }
+
     /// An access token for sending mail through Microsoft Graph (`SEND_SCOPE`).
     /// `NeedsConsent` when the sign-in does not allow it (only one asked with `with_send`
     /// does, or a later one of the same account): the mail goes over SMTP then. Blocking
@@ -586,7 +622,13 @@ impl Tokens {
     /// Drops an access token a server refused, unless another thread has put a newer one in
     /// its place, so the next one asked for is new.
     pub fn forget_access(&self, refused: &str) {
-        for slot in [&self.access, &self.graph, &self.mail, &self.send] {
+        for slot in [
+            &self.access,
+            &self.graph,
+            &self.mail,
+            &self.send,
+            &self.mail_write,
+        ] {
             let mut access = slot.lock().unwrap();
             if access.as_ref().is_some_and(|(token, _)| token == refused) {
                 *access = None;
@@ -622,6 +664,7 @@ impl Tokens {
             graph: Mutex::new(self.graph.lock().unwrap().clone()),
             mail: Mutex::new(self.mail.lock().unwrap().clone()),
             send: Mutex::new(self.send.lock().unwrap().clone()),
+            mail_write: Mutex::new(self.mail_write.lock().unwrap().clone()),
             deadline: self.deadline,
         })
     }
@@ -756,7 +799,14 @@ impl Authorization {
                 ("code", code),
                 ("redirect_uri", &self.redirect_uri),
                 ("code_verifier", &self.verifier),
-                ("scope", SCOPE),
+                (
+                    "scope",
+                    if config.graph_mail {
+                        GRAPH_MAIL_SCOPE
+                    } else {
+                        SCOPE
+                    },
+                ),
             ],
             HTTP_TIMEOUT,
         )?;
@@ -767,7 +817,15 @@ impl Authorization {
             .filter(|r| !r.is_empty())
             .ok_or_else(|| anyhow!("Microsoft did not return a long-lived sign-in"))?;
         let tokens = Tokens::new(config.clone(), refresh, String::new());
-        tokens.remember(&reply.access_token, reply.expires_in);
+        if config.graph_mail {
+            let expiry =
+                SystemTime::now() + Duration::from_secs(reply.expires_in.saturating_sub(60));
+            *tokens.mail_write.lock().unwrap() = Some((reply.access_token.clone(), expiry));
+            *tokens.send.lock().unwrap() = Some((reply.access_token.clone(), expiry));
+            *tokens.graph.lock().unwrap() = Some((reply.access_token, expiry));
+        } else {
+            tokens.remember(&reply.access_token, reply.expires_in);
+        }
         Ok((signed_in, tokens))
     }
 }
