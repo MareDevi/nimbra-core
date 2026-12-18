@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::Read;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result, anyhow, bail};
 use base64::Engine as _;
@@ -22,6 +23,7 @@ const FOLDERS: &[(&str, &str)] = &[
     ("SPAM", "junkemail"),
     ("ARCHIVE", "archive"),
 ];
+const DELTA_PAGES: usize = 12;
 const META: &str = "id,parentFolderId,subject,bodyPreview,from,toRecipients,ccRecipients,receivedDateTime,isRead,isDraft,flag,hasAttachments,importance";
 
 #[derive(Clone, Debug, Deserialize)]
@@ -46,19 +48,19 @@ struct Page<T> {
     delta: Option<String>,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Address {
     email_address: Person,
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Flag {
     flag_status: String,
 }
 
-#[derive(Deserialize)]
+#[derive(Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Item {
     id: String,
@@ -108,6 +110,24 @@ struct ListCursor {
 struct Cursor {
     folders: BTreeMap<String, String>,
     at_ms: i64,
+    #[serde(default)]
+    progress: BTreeMap<String, FolderProgress>,
+    #[serde(default)]
+    turn: usize,
+}
+
+#[derive(Serialize, Deserialize)]
+struct FolderProgress {
+    since_ms: i64,
+    started_ms: Option<i64>,
+}
+
+type FolderListing = Vec<(Folder, String)>;
+
+struct DeltaRows {
+    owner: std::thread::ThreadId,
+    at: Instant,
+    items: HashMap<String, Item>,
 }
 
 pub struct MailClient {
@@ -115,6 +135,8 @@ pub struct MailClient {
     email: String,
     tokens: Arc<Tokens>,
     roles: Mutex<HashMap<String, String>>,
+    folder_listing: Mutex<Option<(Instant, FolderListing)>>,
+    delta_rows: Mutex<Option<DeltaRows>>,
     writes: AtomicU64,
     clock: crate::listing::CountClock,
 }
@@ -160,6 +182,11 @@ fn request(
             .timeout(std::time::Duration::from_secs(60))
             .set("Authorization", &format!("Bearer {token}"))
             .set("Prefer", "IdType=\"ImmutableId\"");
+        let request = if url.contains("/messages/delta") {
+            request.set("Prefer", "IdType=\"ImmutableId\", odata.maxpagesize=100")
+        } else {
+            request
+        };
         let response = match &payload {
             Payload::None => request.call(),
             Payload::Json(value) => request.send_json(value.clone()),
@@ -192,8 +219,28 @@ fn request(
                 limit.slow_down(status, response.header("Retry-After"));
                 return Err(RateLimited.into());
             }
-            Err(crate::http::Error::Status(503, _)) => return Err(Offline.into()),
-            Err(crate::http::Error::Status(status, _)) => {
+            Err(crate::http::Error::Status(503, _)) => {
+                eprintln!("nimbra: Microsoft Graph unavailable (503)");
+                return Err(Offline.into());
+            }
+            Err(crate::http::Error::Status(status, response)) => {
+                if status < 500 && url.contains("/messages/delta") {
+                    let mut body = String::new();
+                    let _ = response
+                        .into_reader()
+                        .take(256 * 1024)
+                        .read_to_string(&mut body);
+                    if serde_json::from_str::<serde_json::Value>(&body)
+                        .ok()
+                        .and_then(|value| value["error"]["code"].as_str().map(str::to_owned))
+                        .is_some_and(|code| {
+                            matches!(code.as_str(), "syncStateNotFound" | "resyncRequired")
+                        })
+                    {
+                        return Err(HistoryExpired.into());
+                    }
+                }
+
                 return Err(Answered {
                     code: status,
                     text: format!("Microsoft Graph refused the request ({status})"),
@@ -229,6 +276,8 @@ impl MailClient {
             email,
             tokens,
             roles: Mutex::new(HashMap::new()),
+            folder_listing: Mutex::new(None),
+            delta_rows: Mutex::new(None),
             writes: AtomicU64::new(0),
             clock: Default::default(),
         }
@@ -238,6 +287,8 @@ impl MailClient {
         let answer = request(&self.tokens, &self.account, method, path, payload)?;
         if method != "GET" {
             self.writes.fetch_add(1, Ordering::Relaxed);
+            *self.folder_listing.lock().unwrap() = None;
+            *self.delta_rows.lock().unwrap() = None;
         }
         Ok(answer)
     }
@@ -277,7 +328,13 @@ impl MailClient {
         Ok(roles.clone())
     }
 
-    fn folders(&self) -> Result<Vec<(Folder, String)>> {
+    fn folders(&self) -> Result<FolderListing> {
+        let mut kept = self.folder_listing.lock().unwrap();
+        if let Some((at, folders)) = &*kept
+            && at.elapsed() < Duration::from_secs(5)
+        {
+            return Ok(folders.clone());
+        }
         let mut pending: Vec<_> = self
             .pages::<Folder>("me/mailFolders?$top=100".into())?
             .into_iter()
@@ -302,6 +359,7 @@ impl MailClient {
             }
             folders.push((folder, name));
         }
+        *kept = Some((Instant::now(), folders.clone()));
         Ok(folders)
     }
 
@@ -451,76 +509,122 @@ impl MailClient {
         Ok(())
     }
 
-    fn delta(&self, previous: Option<Cursor>) -> Result<Changes> {
+    fn delta(&self, mut cursor: Cursor) -> Result<Changes> {
         let at_ms = chrono::Utc::now().timestamp_millis();
         let roles = self.roles()?;
-        let folders = self.folders()?;
+        let mut folders = self.folders()?;
+        folders.sort_by(|(a, _), (b, _)| {
+            let inbox = |folder: &Folder| roles.get(&folder.id).is_some_and(|role| role == "INBOX");
+            inbox(b).cmp(&inbox(a)).then_with(|| a.id.cmp(&b.id))
+        });
         let ids: HashSet<_> = folders
             .iter()
             .map(|(folder, _)| folder.id.as_str())
             .collect();
-        if let Some(previous) = &previous
-            && (previous.folders.len() != ids.len()
-                || previous.folders.keys().any(|id| !ids.contains(id.as_str())))
-        {
+        if cursor.folders.keys().any(|id| !ids.contains(id.as_str())) {
             return Err(HistoryExpired.into());
         }
-        let mut cursor = Cursor {
-            folders: BTreeMap::new(),
-            at_ms,
-        };
+
+        for (folder, _) in &folders {
+            cursor
+                .progress
+                .entry(folder.id.clone())
+                .or_insert(FolderProgress {
+                    since_ms: cursor.at_ms,
+                    started_ms: None,
+                });
+        }
+        cursor.at_ms = at_ms;
         let mut changed = HashSet::new();
+        let mut items = HashMap::new();
+        let mut uncertain = HashSet::new();
         let mut inbox = HashSet::new();
         let mut elsewhere = HashSet::new();
-        for (folder, _) in folders {
-            let mut path = previous
-                .as_ref()
-                .and_then(|prior| prior.folders.get(&folder.id))
-                .cloned()
-                .unwrap_or_else(|| {
-                    format!(
-                        "me/mailFolders/{}/messages/delta?$select=id,isRead,receivedDateTime",
-                        segment(&folder.id)
-                    )
-                });
-            loop {
-                let page: Page<DeltaItem> = match self.get(&path) {
-                    Err(error) if previous.is_some() && is_gone(&error) => {
-                        return Err(HistoryExpired.into());
-                    }
-                    result => result?,
-                };
-                if let Some(prior) = &previous {
-                    for item in page.value {
-                        if item.removed.is_none()
-                            && !item.is_read
-                            && unix_ms(&item.received_date_time).is_some_and(|ms| ms >= prior.at_ms)
-                        {
-                            match roles.get(&folder.id).map(String::as_str) {
-                                Some("INBOX") => {
-                                    inbox.insert(item.id.clone());
-                                }
-                                None => {
-                                    elsewhere.insert(item.id.clone());
-                                }
-                                _ => {}
-                            }
-                        }
-                        changed.insert(item.id);
-                    }
-                }
-                if let Some(next) = page.next {
-                    path = next;
-                } else {
-                    cursor.folders.insert(
-                        folder.id,
-                        page.delta.context("Graph omitted the delta continuation")?,
-                    );
+        let mut pages = 0;
+        let mut finished = HashSet::new();
+        let mut pages_per_folder = HashMap::<String, usize>::new();
+
+        while pages < DELTA_PAGES && finished.len() < folders.len() {
+            let index = cursor.turn % folders.len();
+            cursor.turn = (index + 1) % folders.len();
+            let folder = &folders[index].0;
+            if finished.contains(&folder.id) {
+                continue;
+            }
+            let progress = cursor
+                .progress
+                .get_mut(&folder.id)
+                .context("Missing Graph folder progress")?;
+            let started_ms = progress.started_ms.unwrap_or(at_ms);
+            let path = cursor.folders.get(&folder.id).cloned().unwrap_or_else(|| {
+                format!(
+                    "me/mailFolders/{}/messages/delta?$select={META}",
+                    segment(&folder.id)
+                )
+            });
+            let page: Page<serde_json::Value> = match self.get(&path) {
+                Err(error) if is_gone(&error) => return Err(HistoryExpired.into()),
+                Err(error)
+                    if pages > 0
+                        && (error.is::<RateLimited>()
+                            || error.is::<Offline>()
+                            || error.is::<Busy>()) =>
+                {
+                    cursor.turn = index;
                     break;
                 }
+                result => result?,
+            };
+            pages += 1;
+            let count = pages_per_folder.entry(folder.id.clone()).or_default();
+            *count += 1;
+            for value in page.value {
+                let item: DeltaItem =
+                    serde_json::from_value(value.clone()).context("Invalid Graph delta message")?;
+                if item.removed.is_none()
+                    && !item.is_read
+                    && unix_ms(&item.received_date_time).is_some_and(|ms| ms >= progress.since_ms)
+                {
+                    match roles.get(&folder.id).map(String::as_str) {
+                        Some("INBOX") => {
+                            inbox.insert(item.id.clone());
+                        }
+                        None => {
+                            elsewhere.insert(item.id.clone());
+                        }
+                        _ => {}
+                    }
+                }
+                if !changed.insert(item.id.clone()) || item.removed.is_some() {
+                    uncertain.insert(item.id.clone());
+                    items.remove(&item.id);
+                } else if let Ok(full) = serde_json::from_value::<Item>(value) {
+                    items.insert(item.id, full);
+                }
+            }
+            if let Some(next) = page.next {
+                cursor.folders.insert(folder.id.clone(), next);
+                progress.started_ms = Some(started_ms);
+                if *count >= 3 {
+                    finished.insert(folder.id.clone());
+                }
+            } else {
+                cursor.folders.insert(
+                    folder.id.clone(),
+                    page.delta.context("Graph omitted the delta continuation")?,
+                );
+                progress.since_ms = started_ms;
+                progress.started_ms = None;
+                finished.insert(folder.id.clone());
             }
         }
         elsewhere.retain(|id| !inbox.contains(id));
+        items.retain(|id, _| !uncertain.contains(id));
+        *self.delta_rows.lock().unwrap() = Some(DeltaRows {
+            owner: std::thread::current().id(),
+            at: Instant::now(),
+            items,
+        });
         Ok(Changes {
             latest: serde_json::to_string(&cursor)?,
             threads: changed.into_iter().collect(),
@@ -532,7 +636,14 @@ impl MailClient {
 
 impl Provider for MailClient {
     fn profile(&self) -> Result<(String, String)> {
-        Ok((self.email.clone(), self.delta(None)?.latest))
+        let _: Folder = self.get("me/mailFolders/inbox")?;
+        let cursor = Cursor {
+            folders: BTreeMap::new(),
+            at_ms: chrono::Utc::now().timestamp_millis(),
+            progress: BTreeMap::new(),
+            turn: 0,
+        };
+        Ok((self.email.clone(), serde_json::to_string(&cursor)?))
     }
     fn profile_photo(&self) -> Result<Photo> {
         super::my_photo(self.tokens.as_ref())
@@ -542,12 +653,12 @@ impl Provider for MailClient {
     }
     fn forget_rows(&self) {
         self.roles.lock().unwrap().clear();
+        *self.folder_listing.lock().unwrap() = None;
+        *self.delta_rows.lock().unwrap() = None;
     }
     fn keep_rows_in(&self, _: &Arc<crate::store::Store>) {}
     fn history(&self, start: &str) -> Result<Changes> {
-        self.delta(Some(
-            serde_json::from_str(start).map_err(|_| HistoryExpired)?,
-        ))
+        self.delta(serde_json::from_str(start).map_err(|_| HistoryExpired)?)
     }
     fn threads_page(
         &self,
@@ -721,6 +832,29 @@ impl Provider for MailClient {
     }
     fn summary(&self, id: &str, recipient: bool) -> Result<Summary> {
         Ok(Self::row(self.item(id)?, &self.roles()?, recipient))
+    }
+    fn summaries(&self, ids: &[String], recipient: bool) -> Result<Vec<Option<Summary>>> {
+        let roles = self.roles()?;
+        ids.iter()
+            .map(|id| {
+                let item = self
+                    .delta_rows
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .filter(|rows| {
+                        rows.owner == std::thread::current().id()
+                            && rows.at.elapsed() < Duration::from_secs(60)
+                    })
+                    .and_then(|rows| rows.items.get(id))
+                    .cloned();
+                match item.map_or_else(|| self.item(id), Ok) {
+                    Ok(item) => Ok(Some(Self::row(item, &roles, recipient))),
+                    Err(error) if is_gone(&error) => Ok(None),
+                    Err(error) => Err(error),
+                }
+            })
+            .collect()
     }
     fn thread(&self, id: &str) -> Result<Vec<Message>> {
         let id = thread_of_row(id);
