@@ -244,14 +244,15 @@ fn call(
             Err(crate::http::Error::Status(404, _)) => return Ok(Answer::Gone),
             // Throttled: Graph did nothing with it.
             Err(crate::http::Error::Status(status, response))
-                if status == 429 || (status == 503 && response.header("Retry-After").is_some()) =>
+                if status == 429
+                    || (status == 503
+                        && (!sending || response.header("Retry-After").is_some())) =>
             {
                 if let Some(limit) = &limit {
                     limit.slow_down(status, response.header("Retry-After"));
                 }
                 return Err(RateLimited.into());
             }
-            Err(crate::http::Error::Status(503, _)) if !sending => return Err(Offline.into()),
             Err(crate::http::Error::Status(status, response))
                 if status >= 500 || (sending && status == 408) =>
             {
