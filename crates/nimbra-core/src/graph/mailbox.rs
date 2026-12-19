@@ -31,7 +31,7 @@ const SKIPPED_FOLDERS: &[&str] = &[
 ];
 const MAX_FOLDERS: usize = 5_000;
 const DELTA_PAGES: usize = 12;
-const META: &str = "id,parentFolderId,subject,bodyPreview,from,toRecipients,ccRecipients,receivedDateTime,isRead,isDraft,flag,hasAttachments,importance";
+const META: &str = "id,parentFolderId,internetMessageId,subject,bodyPreview,from,toRecipients,ccRecipients,receivedDateTime,isRead,isDraft,flag,hasAttachments,importance";
 
 #[derive(Clone, Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -87,6 +87,7 @@ struct Flag {
 struct Item {
     id: String,
     parent_folder_id: String,
+    internet_message_id: Option<String>,
     #[serde(default)]
     subject: String,
     #[serde(default)]
@@ -508,7 +509,14 @@ impl MailClient {
             starred: item.flag.flag_status == "flagged",
             message_labels: vec![labels.clone()],
             senders: vec![person.address.to_lowercase()],
+            message_ids: item
+                .internet_message_id
+                .as_deref()
+                .and_then(normal_message_id)
+                .into_iter()
+                .collect(),
             has_attachments: Some(item.has_attachments),
+            has_invite: (!item.has_attachments).then_some(false),
             people: vec![Met {
                 from: person,
                 to,
@@ -1014,6 +1022,24 @@ impl Provider for MailClient {
                 }
             })
             .collect()
+    }
+    fn find_message(&self, message_id: &str) -> Result<Option<String>> {
+        let Some(message_id) = normal_message_id(message_id) else {
+            return Ok(None);
+        };
+        let query = url::form_urlencoded::Serializer::new(String::new())
+            .append_pair(
+                "$filter",
+                &format!(
+                    "internetMessageId eq '{}'",
+                    message_id.replace(char::from(39), "''")
+                ),
+            )
+            .append_pair("$select", "id")
+            .append_pair("$top", "1")
+            .finish();
+        let page: Page<FolderId> = self.get(&format!("me/messages?{query}"))?;
+        Ok(page.value.into_iter().next().map(|item| item.id))
     }
     fn thread(&self, id: &str) -> Result<Vec<Message>> {
         let id = thread_of_row(id);
