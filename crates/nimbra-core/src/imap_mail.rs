@@ -60,6 +60,9 @@ const MORE: usize = 100;
 /// How many of the inbox's newest messages are indexed in the background after its first
 /// page (`MORE` a look), so a scroll down finds them here.
 const WINDOW: usize = 300;
+/// How many older messages of a folder a change looks through, past what is indexed, for
+/// a conversation it doesn't find (`reach_back`), before it takes it for gone.
+const REACH_BACK: usize = 3000;
 /// A connection unused this long is asked a NOOP before it is used: a router or a sleep
 /// can drop one without a word, and a read on it would wait `tls::IO_TIMEOUT` to find out.
 const PROBE_AFTER: Duration = Duration::from_secs(60);
@@ -321,6 +324,10 @@ struct Entry {
     /// they were looked at, until `recheck_attachments` does.
     #[serde(default)]
     has_attachments: Option<bool>,
+    /// Whether it carries a calendar invitation (`has_invite`), `None` until looked at as
+    /// `has_attachments` is.
+    #[serde(default)]
+    invite: Option<bool>,
     /// On Gmail's servers, the message's labels as the app knows them (INBOX, SENT, DRAFT,
     /// a label's id), read with X-GM-LABELS: one copy says all of them, so the folders of
     /// every label need not be looked at. `None` elsewhere.
@@ -353,6 +360,25 @@ struct HtmlPart {
 }
 
 impl Entry {
+    /// Indexed before its parts were looked at for files or an invitation
+    /// (`recheck_attachments`).
+    fn unlooked(&self) -> bool {
+        self.has_attachments.is_none() || self.invite.is_none()
+    }
+
+    /// Sets whether it has files and an invitation from its BODYSTRUCTURE
+    /// (`recheck_attachments`), and says whether that changes what its row shows: not
+    /// known is drawn as none, so only a paperclip or a calendar coming or going is a
+    /// change (an index from before invitations were looked at: a lone `.ics` counted as
+    /// a file).
+    fn look_at(&mut self, structure: &imap_proto::BodyStructure) -> bool {
+        let shown = |e: &Self| (e.has_attachments == Some(true), e.invite == Some(true));
+        let before = shown(self);
+        self.has_attachments = Some(has_attachment(structure));
+        self.invite = Some(has_invite(structure));
+        shown(self) != before
+    }
+
     /// `Pass` with a `dmarc_domain`, which is only read when DMARC passed for the sender.
     fn authenticity(&self) -> crate::mail::Authenticity {
         if self.dmarc_domain.is_some() {
@@ -769,7 +795,7 @@ fn recheck_attachments(
         .messages
         .iter()
         .rev()
-        .filter(|(_, entry)| entry.has_attachments.is_none())
+        .filter(|(_, entry)| entry.unlooked())
         .map(|(uid, _)| *uid)
         .take(RECOUNT)
         .collect();
@@ -785,12 +811,10 @@ fn recheck_attachments(
                 let (Some(uid), Some(structure)) = (fetch.uid, fetch.bodystructure()) else {
                     continue;
                 };
-                if let Some(entry) = known.messages.get_mut(&uid) {
-                    let has = has_attachment(structure);
-                    entry.has_attachments = Some(has);
-                    if has {
-                        touched.push((entry.thread.clone(), false));
-                    }
+                if let Some(entry) = known.messages.get_mut(&uid)
+                    && entry.look_at(structure)
+                {
+                    touched.push((entry.thread.clone(), false));
                 }
             }
         },
@@ -798,13 +822,49 @@ fn recheck_attachments(
     // One whose parts could not be read (or that went meanwhile) is not asked again on
     // every look: it shows no files.
     for uid in uids {
-        if let Some(entry) = known.messages.get_mut(&uid)
-            && entry.has_attachments.is_none()
-        {
-            entry.has_attachments = Some(false);
+        if let Some(entry) = known.messages.get_mut(&uid) {
+            entry.has_attachments.get_or_insert(false);
+            entry.invite.get_or_insert(false);
         }
     }
     Ok(())
+}
+
+/// Whether a message carries a calendar invitation, from its BODYSTRUCTURE: a part named
+/// `.ics`, or a nameless calendar (`text/calendar`, `application/ics`) as Outlook sends one
+/// beside the text (`mail::is_invite_file`).
+fn has_invite(structure: &imap_proto::BodyStructure) -> bool {
+    use imap_proto::BodyStructure as Part;
+    match structure {
+        Part::Multipart { bodies, .. } => bodies.iter().any(has_invite),
+        Part::Basic { common, .. } | Part::Text { common, .. } => is_calendar(common),
+        Part::Message { .. } => false,
+    }
+}
+
+/// One part's side of `has_invite` (`mail::is_invite_file`), which `has_attachment` leaves
+/// out. A name split or encoded (RFC 2231: `filename*0*`) is read by its last piece, which
+/// ends as the name does.
+fn is_calendar(common: &imap_proto::BodyContentCommon) -> bool {
+    let name = |params: &imap_proto::BodyParams| {
+        params
+            .iter()
+            .flatten()
+            .filter(|(key, _)| {
+                let key = key.to_ascii_lowercase();
+                ["name", "filename"].iter().any(|name| {
+                    key.strip_prefix(name)
+                        .is_some_and(|rest| rest.is_empty() || rest.starts_with('*'))
+                })
+            })
+            .map(|(_, value)| value.to_string())
+            .next_back()
+    };
+    let name = name(&common.ty.params)
+        .or_else(|| common.disposition.as_ref().and_then(|d| name(&d.params)))
+        .unwrap_or_default();
+    let mime = format!("{}/{}", common.ty.ty, common.ty.subtype);
+    crate::mail::is_invite_file(&name, &mime)
 }
 
 /// Whether files are attached to a message, from its BODYSTRUCTURE, by the rule a message
@@ -838,6 +898,7 @@ fn any_attached(structure: &imap_proto::BodyStructure, related: bool) -> bool {
             is_attached(common, other)
                 && !(related && other.id.is_some())
                 && !is_signature(&common.ty)
+                && !is_calendar(common)
         }
         Part::Message { common, other, .. } => is_attached(common, other),
     }
@@ -990,7 +1051,7 @@ fn unchanged(known: &Indexed, now: Seen) -> bool {
 fn stands(known: &Indexed, validity: u32, now: Seen) -> bool {
     known.uid_validity == validity
         && known.uid_next != 0
-        && !known.messages.values().any(|e| e.has_attachments.is_none())
+        && !known.messages.values().any(Entry::unlooked)
         && unchanged(known, now)
 }
 
@@ -1629,7 +1690,13 @@ pub struct Client {
     /// A whole mailbox read as a shared one (`Client::shared_mailbox`): every folder is a
     /// folder of this `Shared` (`whole_mailbox`). `None` for an account's own mailbox.
     delegate: Option<Shared>,
+    /// The Message-IDs of the drafts last saved, by the id each was saved under: the server
+    /// may give one a new UID by itself before the index has it (`remove_draft`).
+    saved_drafts: Mutex<VecDeque<(String, String)>>,
 }
+
+/// How many saved drafts' Message-IDs are kept (`Client::saved_drafts`).
+const SAVED_DRAFTS_KEPT: usize = 256;
 
 /// A count of the unread outside the inbox, kept so that the next ones return it until it
 /// is due again: never counted on this connection, the change feed moved since (`seq`, the
@@ -1818,6 +1885,18 @@ impl Drop for Client {
 }
 
 impl Client {
+    /// The thread of the indexed message with this Message-ID (`normal_message_id`'s
+    /// form, as the index keeps them), if one is. Memory only.
+    fn indexed_thread(&self, message_id: &str) -> Option<String> {
+        let state = self.state.lock().unwrap();
+        state
+            .folders
+            .values()
+            .flat_map(|folder| folder.messages.values())
+            .find(|entry| entry.message_id == message_id)
+            .map(|entry| entry.thread.clone())
+    }
+
     pub fn new(account: String, email: String, servers: Servers, credential: Credential) -> Self {
         Client {
             account,
@@ -1852,6 +1931,7 @@ impl Client {
             elsewhere_kept: Mutex::default(),
             replies_searched: Mutex::default(),
             delegate: None,
+            saved_drafts: Mutex::default(),
         }
     }
 
@@ -1992,7 +2072,8 @@ impl Client {
                         cause
                             .downcast_ref::<::imap::Error>()
                             .is_some_and(unreadable)
-                    }) {
+                    }) || out_of_step(&error)
+                    {
                         error.context(format!("Nimbra could not read a reply from {host}"))
                     } else {
                         error.context(format!("{host} ended the connection"))
@@ -2397,7 +2478,7 @@ impl Client {
             return Ok(false);
         }
         let fresh = known.uid_validity != validity || known.uid_next == 0;
-        let uncounted = known.messages.values().any(|e| e.has_attachments.is_none());
+        let uncounted = known.messages.values().any(Entry::unlooked);
         let mut touched: Vec<(String, bool)> = Vec::new();
         // A folder looked at for the first time: its messages are no change to anything
         // listed, except to threads already indexed elsewhere (a label they have, a reply).
@@ -2795,7 +2876,7 @@ impl Client {
                 let message_id = if crate::mail::is_message_id(&headers.message_id) {
                     headers.message_id.clone()
                 } else {
-                    format!("<{key}@nimbra.invalid>")
+                    format!("<{key}@{MADE_UP_DOMAIN}>")
                 };
                 let timestamp_ms = crate::mail::shown_time(
                     Some(headers.timestamp_ms),
@@ -2821,6 +2902,7 @@ impl Client {
                         dmarc_domain,
                         authenticity,
                         has_attachments: fetch.bodystructure().map(has_attachment),
+                        invite: fetch.bodystructure().map(has_invite),
                         labels: fetch.gmail_labels().map(gmail_labels),
                         preview_due: preview_due(
                             preview,
@@ -4150,7 +4232,8 @@ impl Client {
         let mut planned: Vec<Result<()>> = Vec::new();
         let sent = self.with(false, |connection| {
             let folders = self.folders(connection)?;
-            let copies = self.copies_of(&folders, items.iter().map(|i| i.thread.as_str()));
+            let mut copies = self.copies_of(&folders, items.iter().map(|i| i.thread.as_str()));
+            self.reach_back(connection, &folders, items, &mut copies)?;
             let mut held = Held::default();
             for item in items {
                 // A message row's copies alone (several of a thread may be in one batch).
@@ -4215,6 +4298,62 @@ impl Client {
             }
         }
         results
+    }
+
+    /// Threads of `items` with no copy indexed may be older than the index reaches: a
+    /// folder is indexed from its newest messages back (`WINDOW` of the inbox, more as a
+    /// list is paged), while the app keeps older rows of its own. Each folder the change
+    /// takes them out of is indexed further back, `MORE` at a time, until they are found,
+    /// it is indexed whole, or `REACH_BACK` more were looked at: a thread already gone
+    /// (archived on another device, a stale row) must not have a whole large folder
+    /// indexed, holding the connection, only to be answered gone. A server that refuses a
+    /// fetch on the way stops the reach in that folder; the threads not found are then
+    /// gone, as before, and the others go ahead.
+    fn reach_back(
+        &self,
+        connection: &mut Connection,
+        folders: &[Folder],
+        items: &[Relabel],
+        copies: &mut HashMap<String, Vec<(Folder, u32, Entry)>>,
+    ) -> Result<()> {
+        // Found: a copy of the thread, or for a message row of that message.
+        let found = |copies: &HashMap<String, Vec<(Folder, u32, Entry)>>, item: &Relabel| {
+            copies
+                .get(&item.thread)
+                .is_some_and(|c| !of_message(c, item.message.as_deref()).is_empty())
+        };
+        // The folders each item not found is taken out of.
+        let mut wanted: Vec<(Folder, Vec<&Relabel>)> = Vec::new();
+        for item in items
+            .iter()
+            .filter(|i| is_thread_id(&i.thread) && !found(&*copies, i))
+        {
+            for folder in item.remove.iter().filter_map(|l| labelled(folders, l)) {
+                match wanted.iter_mut().find(|(f, _)| f.name == folder.name) {
+                    Some((_, wanting)) => wanting.push(item),
+                    None => wanted.push((folder.clone(), vec![item])),
+                }
+            }
+        }
+        for (folder, wanting) in wanted {
+            let mut looked = 0;
+            while looked < REACH_BACK && wanting.iter().any(|i| !found(&*copies, i)) {
+                match self.extend_folder(connection, &folder) {
+                    Ok(true) => looked += MORE,
+                    Ok(false) => break,
+                    Err(error) if broken(&error) => return Err(error),
+                    Err(_) => break,
+                }
+                let left: Vec<&str> = wanting
+                    .iter()
+                    .filter(|i| !found(&*copies, i))
+                    .map(|i| i.thread.as_str())
+                    .collect();
+                // Every copy of each, indexed anywhere: replaces what was known of it.
+                copies.extend(self.copies_of(folders, left));
+            }
+        }
+        Ok(())
     }
 
     /// What `change` does to thread `id`, as a relabel; `copies` are its copies (used, and
@@ -4552,7 +4691,12 @@ impl Client {
                         })
                         .copied()
                         .collect();
-                    if targets.is_empty() && !leaving.is_empty() && leaving.len() == copies.len() {
+                    // Where each message is in one folder, a copy elsewhere is a message of
+                    // its own (the user's own in Sent, come back to the inbox): what leaves
+                    // with nowhere to go still moves, or it would stay where it was.
+                    let nowhere =
+                        leaving.len() == copies.len() || (one_folder && add_here.is_empty());
+                    if targets.is_empty() && !leaving.is_empty() && nowhere {
                         // Its last folder: it goes to Archive instead of nowhere.
                         if archive.is_none() {
                             let made = if shared {
@@ -4754,9 +4898,28 @@ impl Client {
         self.save();
     }
 
+    /// The Message-ID Nimbra gave the draft `id` as it saved it, while that save is among
+    /// the last `SAVED_DRAFTS_KEPT`. Never the index's: a draft another client saved may
+    /// keep its Message-ID from one save to the next, and that client's newer save is not
+    /// this one to take out.
+    fn draft_message_id(&self, id: &str) -> Option<String> {
+        let saved = self.saved_drafts.lock().unwrap();
+        saved
+            .iter()
+            .find(|(key, _)| key == id)
+            .map(|(_, message_id)| message_id.clone())
+    }
+
     /// Takes the draft `id` off the server, leaving the index to `drafts_changed`.
+    ///
+    /// Proton Mail Bridge gives a draft a new UID moments after it is saved, once Proton has
+    /// it, and deleting a UID that is gone is no error: the draft of a sent message stayed
+    /// in Drafts. One Nimbra saved that is not under its UID any more is found by the
+    /// Message-ID it was saved with, which every save makes anew, so no other draft (nor a
+    /// later save of this one) is taken.
     fn remove_draft(&self, id: &str) -> Result<()> {
         let (folder, validity, uid) = parse_key(id)?;
+        let message_id = self.draft_message_id(id);
         self.with(false, |connection| {
             let mailbox = Self::select(connection, &folder)?;
             if mailbox.uid_validity.is_some_and(|v| v != validity) {
@@ -4775,6 +4938,22 @@ impl Client {
             if role != Role::Drafts {
                 bail!("unexpected draft id");
             }
+            // Only a draft Nimbra saved is looked for under another UID; any other is taken
+            // out by its own, as before.
+            let uid = match &message_id {
+                Some(message_id) => {
+                    let here = connection.session.uid_search(format!("UID {uid}"))?;
+                    if here.contains(&uid) {
+                        uid
+                    } else {
+                        match find_by_message_id(&mut connection.session, message_id)? {
+                            Some(uid) => uid,
+                            None => return Ok(()),
+                        }
+                    }
+                }
+                None => uid,
+            };
             let entry = Entry {
                 message_id: String::new(),
                 thread: String::new(),
@@ -4789,6 +4968,7 @@ impl Client {
                 dmarc_domain: None,
                 authenticity: Default::default(),
                 has_attachments: None,
+                invite: None,
                 labels: None,
                 preview_due: None,
             };
@@ -5557,6 +5737,30 @@ impl Provider for Client {
         })
     }
 
+    /// The index first (every listed message's Message-ID, no network), then a UID SEARCH
+    /// HEADER Message-ID in the folders most likely to hold it, a group at a time, stopping
+    /// at the first that does (`find_places`); what is found is indexed as a search's is.
+    fn find_message(&self, message_id: &str) -> Result<Option<String>> {
+        let Some(id) = crate::mail::normal_message_id(message_id) else {
+            return Ok(None);
+        };
+        if let Some(thread) = self.indexed_thread(&id) {
+            return Ok(Some(thread));
+        }
+        let criteria = format!("HEADER Message-ID {}", quote(&id)?);
+        self.with(true, |connection| {
+            let folders = self.folders(connection)?;
+            let gmail = self.gmail_way(&folders).is_some();
+            for group in find_places(&folders, gmail) {
+                let (found, _) = self.search_folders(connection, &group, &criteria)?;
+                if let Some((thread, _)) = found.into_iter().next() {
+                    return Ok(Some(thread));
+                }
+            }
+            Ok(None)
+        })
+    }
+
     /// The messages (not conversations) that match, so not exact as conversations. Right
     /// after the same search (within `SEARCH_TOTAL_FRESH`), the total it found, with no
     /// command sent; otherwise counted by SEARCH alone in the folders a search looks in.
@@ -5847,6 +6051,11 @@ impl Provider for Client {
                 &[::imap::types::Flag::Draft, ::imap::types::Flag::Seen],
             )?
             .ok_or_else(|| anyhow!("The draft was saved, but the server did not say where."))?;
+        {
+            let mut saved = self.saved_drafts.lock().unwrap();
+            saved.truncate(SAVED_DRAFTS_KEPT - 1);
+            saved.push_front((key.clone(), message_id.clone()));
+        }
         if let Some(old) = id {
             let _ = self.remove_draft(old);
         }
@@ -6931,8 +7140,26 @@ fn broken(error: &anyhow::Error) -> bool {
     error.chain().any(|cause| {
         matches!(
             cause.downcast_ref::<::imap::Error>(),
-            Some(::imap::Error::Io(_) | ::imap::Error::ConnectionLost | ::imap::Error::Bye(_))
+            Some(
+                ::imap::Error::Io(_)
+                    | ::imap::Error::ConnectionLost
+                    | ::imap::Error::Bye(_)
+                    // A reply to an earlier command where this one's was due: the
+                    // connection is a reply behind, and every command after would read the
+                    // one before it. It goes, and a new one is opened.
+                    | ::imap::Error::TagMismatch(_)
+            )
         ) || cause.downcast_ref::<std::io::Error>().is_some()
+    })
+}
+
+/// The connection's replies came out of step with its commands (`broken`).
+fn out_of_step(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        matches!(
+            cause.downcast_ref::<::imap::Error>(),
+            Some(::imap::Error::TagMismatch(_))
+        )
     })
 }
 
@@ -7618,20 +7845,16 @@ fn summary(id: &str, copies: &[(&Folder, &Entry)], recipient: bool) -> Summary {
         .map_or_else(Default::default, Entry::authenticity);
     // Each message from whichever copy has been looked at: any with files is enough; none
     // only once every message has been looked at.
-    let looked: Vec<Option<bool>> = messages
-        .iter()
-        .map(|message| {
+    let looked = |of: fn(&Entry) -> Option<bool>| {
+        crate::mail::any_of(messages.iter().map(|message| {
             copies
                 .iter()
                 .filter(|(_, e)| e.message_id == message.message_id)
-                .find_map(|(_, e)| e.has_attachments)
-        })
-        .collect();
-    let has_attachments = if looked.contains(&Some(true)) {
-        Some(true)
-    } else {
-        looked.iter().all(Option::is_some).then_some(false)
+                .find_map(|(_, e)| of(e))
+        }))
     };
+    let has_attachments = looked(|e| e.has_attachments);
+    let has_invite = looked(|e| e.invite);
     Summary {
         id: id.to_string(),
         sender,
@@ -7653,9 +7876,55 @@ fn summary(id: &str, copies: &[(&Folder, &Entry)], recipient: bool) -> Summary {
             .iter()
             .map(|m| m.from.address.trim().to_lowercase())
             .collect(),
+        message_ids: messages
+            .iter()
+            .filter_map(|m| real_message_id(&m.message_id))
+            .collect(),
         has_attachments,
+        has_invite,
         people,
     }
+}
+
+/// Where to look for an email by its Message-ID (`Provider::find_message`), a group at a
+/// time, most likely first: on Gmail's servers All Mail (every message but Spam and
+/// Trash), then those two; elsewhere the Inbox, Sent and the Archive, then every other
+/// folder of the account's own (never a shared mailbox's).
+fn find_places(folders: &[Folder], gmail: bool) -> Vec<Vec<Folder>> {
+    let of = |roles: &[Role]| -> Vec<Folder> {
+        folders
+            .iter()
+            .filter(|f| roles.contains(&f.role))
+            .cloned()
+            .collect()
+    };
+    let first: &[Role] = if gmail {
+        &[Role::All]
+    } else {
+        &[Role::Inbox, Role::Sent, Role::Archive]
+    };
+    let then = folders
+        .iter()
+        .filter(|f| f.role != Role::Shared && !first.contains(&f.role))
+        .filter(|f| !gmail || matches!(f.role, Role::Trash | Role::Junk))
+        .cloned()
+        .collect();
+    [of(first), then]
+        .into_iter()
+        .filter(|group: &Vec<Folder>| !group.is_empty())
+        .collect()
+}
+
+/// The domain of the Message-ID made up for a message that came without one
+/// (`<key@nimbra.invalid>`, `.invalid` being reserved for names that are never real).
+const MADE_UP_DOMAIN: &str = "nimbra.invalid";
+
+/// A message's Message-ID for links to it (`Summary::message_ids`): its own, never one made
+/// up for a message that came without (`MADE_UP_DOMAIN`), which no other app or device
+/// would know.
+fn real_message_id(message_id: &str) -> Option<String> {
+    crate::mail::normal_message_id(message_id)
+        .filter(|id| !id.ends_with(&format!("@{MADE_UP_DOMAIN}>")))
 }
 
 /// The id of the thread a message is in, as the listing names it: its first References,
@@ -9153,6 +9422,50 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_email_is_looked_for_where_it_most_likely_is() {
+        let names = |groups: Vec<Vec<Folder>>| -> Vec<Vec<String>> {
+            groups
+                .into_iter()
+                .map(|g| g.into_iter().map(|f| f.name).collect())
+                .collect()
+        };
+        let folders = vec![
+            Folder::own("INBOX", Role::Inbox),
+            Folder::own("Sent", Role::Sent),
+            Folder::own("Drafts", Role::Drafts),
+            Folder::own("Archive", Role::Archive),
+            Folder::own("Trash", Role::Trash),
+            Folder::own("Projects", Role::Label),
+            Folder::own("Others/Team", Role::Shared),
+        ];
+        assert_eq!(
+            names(find_places(&folders, false)),
+            vec![
+                vec!["INBOX", "Sent", "Archive"],
+                vec!["Drafts", "Trash", "Projects"],
+            ]
+        );
+        // Gmail's servers: All Mail holds all but Spam and Trash.
+        let gmail = vec![
+            Folder::own("INBOX", Role::Inbox),
+            Folder::own("[Gmail]/All Mail", Role::All),
+            Folder::own("[Gmail]/Spam", Role::Junk),
+            Folder::own("[Gmail]/Trash", Role::Trash),
+            Folder::own("Work", Role::Label),
+        ];
+        assert_eq!(
+            names(find_places(&gmail, true)),
+            vec![
+                vec!["[Gmail]/All Mail"],
+                vec!["[Gmail]/Spam", "[Gmail]/Trash"]
+            ]
+        );
+        // A message made up an id for is never linked to.
+        assert_eq!(real_message_id("<k1@nimbra.invalid>"), None);
+        assert_eq!(real_message_id(" <a@x> ").as_deref(), Some("<a@x>"));
+    }
+
+    #[test]
     fn a_refused_microsoft_token_says_what_the_server_said() {
         let refusal = anyhow!(SignedOut {
             account: "a1".into(),
@@ -9620,6 +9933,22 @@ mod tests {
         };
         assert!(matches!(error, ::imap::Error::Bye(_)));
         assert!(!unreadable(&error));
+    }
+
+    #[test]
+    fn a_connection_a_reply_behind_is_broken_not_used_again() {
+        // A reply left unread (a3's) comes where the next command's (a4) was due.
+        let mut session = scripted_session("a3 OK done\r\na3 OK late\r\na4 OK done\r\n");
+        session.noop().expect("in step");
+        let error = anyhow::Error::new(session.noop().unwrap_err());
+        assert!(matches!(
+            error.downcast_ref::<::imap::Error>(),
+            Some(::imap::Error::TagMismatch(_))
+        ));
+        assert!(broken(&error), "dropped and opened again");
+        assert!(out_of_step(&error));
+        assert!(!unreachable(&error), "not offline");
+        assert!(!refused(&error));
     }
 
     #[test]
@@ -10118,6 +10447,7 @@ mod tests {
             dmarc_domain: None,
             authenticity: Default::default(),
             has_attachments: None,
+            invite: None,
             labels: None,
             preview_due: None,
         };
@@ -10224,6 +10554,7 @@ mod tests {
             dmarc_domain: None,
             authenticity: Default::default(),
             has_attachments: None,
+            invite: None,
             labels: None,
             preview_due: None,
         };
@@ -11948,6 +12279,7 @@ mod tests {
     fn a_folder_stands_only_as_indexed_with_every_attachment_looked_at() {
         let mut counted = entry("<a@x>", "t1", 1, true);
         counted.has_attachments = Some(false);
+        counted.invite = Some(false);
         let known = Indexed {
             uid_validity: 7,
             uid_next: 50,
@@ -12356,6 +12688,7 @@ mod tests {
             dmarc_domain: None,
             authenticity: Default::default(),
             has_attachments: Some(false),
+            invite: Some(false),
             labels: None,
             preview_due: None,
         }
@@ -13658,6 +13991,107 @@ mod tests {
     }
 
     #[test]
+    fn bodystructure_tells_an_invitation() {
+        let invite = |s: &str| has_invite(&outline(s));
+        // Outlook's: the event a nameless text/calendar beside the text and HTML.
+        assert!(invite(
+            r#"(("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "7BIT" 12 1 NIL NIL NIL NIL)("TEXT" "HTML" ("CHARSET" "utf-8") NIL NIL "7BIT" 40 2 NIL NIL NIL NIL)("TEXT" "CALENDAR" ("CHARSET" "utf-8" "METHOD" "REQUEST") NIL NIL "BASE64" 900 12 NIL NIL NIL NIL) "ALTERNATIVE" ("BOUNDARY" "b1") NIL NIL NIL)"#
+        ));
+        // A file named .ics, whatever its type says.
+        assert!(invite(
+            r#"(("TEXT" "PLAIN" NIL NIL NIL "7BIT" 12 1 NIL NIL NIL NIL)("APPLICATION" "OCTET-STREAM" ("NAME" "Meeting.ICS") NIL NIL "BASE64" 900 NIL ("ATTACHMENT" ("FILENAME" "Meeting.ICS")) NIL NIL) "MIXED" ("BOUNDARY" "b1") NIL NIL NIL)"#
+        ));
+        // A lone invitation is not a file for the paperclip; beside a PDF, the PDF is.
+        let ics = r#"("APPLICATION" "OCTET-STREAM" ("NAME" "Meeting.ICS") NIL NIL "BASE64" 900 NIL ("ATTACHMENT" ("FILENAME" "Meeting.ICS")) NIL NIL)"#;
+        let pdf = r#"("APPLICATION" "PDF" ("NAME" "Plan.pdf") NIL NIL "BASE64" 4200 NIL ("ATTACHMENT" ("FILENAME" "Plan.pdf")) NIL NIL)"#;
+        let text = r#"("TEXT" "PLAIN" NIL NIL NIL "7BIT" 12 1 NIL NIL NIL NIL)"#;
+        let mixed = |parts: &str| format!(r#"({parts} "MIXED" ("BOUNDARY" "b1") NIL NIL NIL)"#);
+        assert!(!attached(&mixed(&format!("{text}{ics}"))));
+        assert!(attached(&mixed(&format!("{text}{ics}{pdf}"))));
+        // Text and a PDF: none.
+        assert!(!invite(
+            r#"(("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "7BIT" 12 1 NIL NIL NIL NIL)("APPLICATION" "PDF" ("NAME" "Plan.pdf") NIL NIL "BASE64" 4200 NIL ("ATTACHMENT" ("FILENAME" "Plan.pdf")) NIL NIL) "MIXED" ("BOUNDARY" "b1") NIL NIL NIL)"#
+        ));
+        // A file only typed as a calendar under another name stays a file.
+        let notes = r#"("TEXT" "CALENDAR" ("NAME" "notes.txt") NIL NIL "BASE64" 900 12 NIL ("ATTACHMENT" ("FILENAME" "notes.txt")) NIL NIL)"#;
+        assert!(!invite(&mixed(&format!("{text}{notes}"))));
+        assert!(attached(&mixed(&format!("{text}{notes}"))));
+        // Its name encoded (RFC 2231) is still a name.
+        let encoded = r#"("TEXT" "CALENDAR" NIL NIL NIL "BASE64" 900 12 NIL ("ATTACHMENT" ("FILENAME*" "utf-8''Agenda%20draft.ics")) NIL NIL)"#;
+        assert!(invite(&mixed(&format!("{text}{encoded}"))));
+    }
+
+    #[test]
+    fn an_index_from_before_invitations_is_looked_at_again_and_lists_only_what_changed() {
+        // Kept before invitations were read: its files known, its invitation not.
+        let kept = |files: bool| {
+            let mut entry = entry("<a@x>", "t1", 1, true);
+            entry.has_attachments = Some(files);
+            let mut value = serde_json::to_value(&entry).unwrap();
+            value.as_object_mut().unwrap().remove("invite");
+            serde_json::from_value::<Entry>(value).unwrap()
+        };
+        let old = kept(true);
+        assert_eq!(old.invite, None);
+        assert!(old.unlooked(), "looked at again");
+        let known = Indexed {
+            uid_validity: 7,
+            uid_next: 50,
+            exists: Some(1),
+            mod_seq: Some(900),
+            messages: BTreeMap::from([(49, old)]),
+            ..Default::default()
+        };
+        let now = Seen {
+            next: 50,
+            exists: 1,
+            mod_seq: Some(900),
+        };
+        assert!(!stands(&known, 7, now));
+        let text = r#"("TEXT" "PLAIN" NIL NIL NIL "7BIT" 12 1 NIL NIL NIL NIL)"#;
+        let ics = r#"("APPLICATION" "OCTET-STREAM" ("NAME" "Meeting.ics") NIL NIL "BASE64" 900 NIL ("ATTACHMENT" ("FILENAME" "Meeting.ics")) NIL NIL)"#;
+        let pdf = r#"("APPLICATION" "PDF" ("NAME" "Plan.pdf") NIL NIL "BASE64" 4200 NIL ("ATTACHMENT" ("FILENAME" "Plan.pdf")) NIL NIL)"#;
+        let mixed = |parts: &str| {
+            outline(&format!(
+                r#"({parts} "MIXED" ("BOUNDARY" "b1") NIL NIL NIL)"#
+            ))
+        };
+        // A lone invitation once counted as a file: the paperclip goes, a calendar comes.
+        let mut entry = kept(true);
+        assert!(entry.look_at(&mixed(&format!("{text}{ics}"))));
+        assert_eq!(
+            (entry.has_attachments, entry.invite),
+            (Some(false), Some(true))
+        );
+        assert!(!entry.unlooked());
+        // A PDF: its row shows the same, so its thread is not listed again.
+        let mut entry = kept(true);
+        assert!(!entry.look_at(&mixed(&format!("{text}{pdf}"))));
+        assert_eq!(
+            (entry.has_attachments, entry.invite),
+            (Some(true), Some(false))
+        );
+        // Nothing attached: the same.
+        let mut entry = kept(false);
+        assert!(!entry.look_at(&outline(text)));
+        assert_eq!(
+            (entry.has_attachments, entry.invite),
+            (Some(false), Some(false))
+        );
+        // Never looked at: only what shows is a change.
+        let mut entry = kept(false);
+        entry.has_attachments = None;
+        assert!(!entry.look_at(&outline(text)));
+        entry.has_attachments = None;
+        entry.invite = None;
+        assert!(entry.look_at(&mixed(&format!("{text}{pdf}{ics}"))));
+        assert_eq!(
+            (entry.has_attachments, entry.invite),
+            (Some(true), Some(true))
+        );
+    }
+
+    #[test]
     fn bodystructure_leaves_out_images_in_the_body_and_reads_nested_parts() {
         // related( alternative(text, html), the logo inline with a Content-ID ): no files.
         let logo = r#"((("TEXT" "PLAIN" ("CHARSET" "utf-8") NIL NIL "7BIT" 12 1 NIL NIL NIL NIL)("TEXT" "HTML" ("CHARSET" "utf-8") NIL NIL "7BIT" 40 2 NIL NIL NIL NIL) "ALTERNATIVE" ("BOUNDARY" "b3") NIL NIL NIL)("IMAGE" "PNG" ("NAME" "logo.png") "<logo1>" NIL "BASE64" 900 NIL ("INLINE" ("FILENAME" "logo.png")) NIL NIL) "RELATED" ("BOUNDARY" "b2") NIL NIL NIL)"#;
@@ -14295,6 +14729,68 @@ mod live {
         c.sync_watched(true).unwrap();
         c.sync_watched(true).unwrap();
         assert_eq!(count(&c), WINDOW);
+    }
+
+    #[test]
+    #[ignore]
+    fn live_an_inbox_thread_older_than_the_index_is_still_archived() {
+        let user = format!("o{}x{}@example.org", std::process::id(), line!());
+        let c = client(&user);
+        c.profile().unwrap();
+        // A day apart, oldest first, as an inbox gathers them.
+        let first = chrono::DateTime::parse_from_rfc2822("Mon, 1 Jan 2024 10:00:00 +0000").unwrap();
+        for n in 0..450 {
+            let at = first + chrono::Duration::days(n);
+            let raw = mail(&format!("<o{n}@x>"), &format!("O{n}"), "", ".")
+                .replace("Mon, 23 Nov 2026 10:00:00 +0000", &at.to_rfc2822());
+            c.with(false, |x| {
+                x.session
+                    .append("INBOX", raw.as_bytes())
+                    .flag(::imap::types::Flag::Seen)
+                    .internal_date(at)
+                    .finish()?;
+                Ok(())
+            })
+            .unwrap();
+        }
+        // The app knows the oldest thread from before (its own store, or a list paged to
+        // the end on another device): this index has only the inbox's newest `WINDOW`.
+        let id = {
+            let other = client(&user);
+            let mut next: Option<String> = None;
+            let mut oldest = None;
+            loop {
+                let (rows, more) = other
+                    .threads_page(View::Inbox, None, 100, next.as_deref())
+                    .unwrap();
+                oldest = rows
+                    .into_iter()
+                    .find(|r| r.subject == "O0")
+                    .map(|r| r.id)
+                    .or(oldest);
+                next = more;
+                if next.is_none() {
+                    break;
+                }
+            }
+            oldest.expect("the oldest thread listed")
+        };
+        c.threads_page(View::Inbox, None, 30, None).unwrap();
+        for _ in 0..3 {
+            c.sync_watched(true).unwrap();
+        }
+        let known = |c: &Client| {
+            let state = c.state.lock().unwrap();
+            state.folders["INBOX"]
+                .messages
+                .values()
+                .any(|e| e.thread == id)
+        };
+        assert!(!known(&c), "the oldest thread is past the index");
+
+        // Done goes to the server, rather than being answered as gone.
+        c.change(&id, Change::Archive).unwrap();
+        assert_eq!(held(&c, &["INBOX", "Archive"]), vec![449, 1]);
     }
 
     #[test]
@@ -15216,6 +15712,94 @@ mod live {
         );
         let (inbox, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
         assert!(inbox.iter().any(|r| r.id == quote));
+    }
+
+    /// A reply of the user's own that came back to the inbox (it was sent to an address
+    /// that forwards here too), so it is in Sent and in the inbox with one Message-ID, on a
+    /// server that keeps each message in one folder: Done moves the inbox's copy to
+    /// Archive, and back again, and the one in Sent stays.
+    #[test]
+    #[ignore]
+    fn live_one_folder_done_takes_a_sent_mail_that_came_back() {
+        let user = format!("cameback{}", std::process::id());
+        let c = client(&user);
+        let raw = mail("<cameback@x>", "Re: Order", "", "Hello");
+        put(&c, "Sent", &raw, true);
+        put(&c, "INBOX", &raw, false);
+        c.state.lock().unwrap().one_folder = true;
+        let counts = || {
+            ["INBOX", "Sent", "Archive"].map(|folder| {
+                c.with(false, |x| {
+                    Ok(x.session.status(folder, "(MESSAGES)")?.exists)
+                })
+                .unwrap()
+            })
+        };
+        // Both copies known, as once Sent was looked at.
+        c.threads_page(View::Sent, None, 30, None).unwrap();
+        let (inbox, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        let id = inbox[0].id.clone();
+
+        c.change(&id, Change::Archive).unwrap();
+        assert_eq!(counts(), [0, 1, 1], "the inbox's copy was not archived");
+        let (inbox, _) = c.threads_page(View::Inbox, None, 30, None).unwrap();
+        assert!(inbox.iter().all(|r| r.id != id));
+
+        c.change(&id, Change::Unarchive).unwrap();
+        assert_eq!(counts(), [1, 1, 0]);
+    }
+
+    /// A server that gives a saved draft a new UID by itself, as Proton Mail Bridge does
+    /// moments after it is saved: discarding the draft, or saving it again, by the id it was
+    /// saved under still takes it out of Drafts, and no other draft.
+    #[test]
+    #[ignore]
+    fn live_a_draft_the_server_renumbered_is_still_removed() {
+        let user = format!("renumbered{}@example.org", std::process::id());
+        let c = client(&user);
+        let draft = |subject: &str| Outgoing {
+            to: "ana@example.com".into(),
+            subject: subject.into(),
+            body: "Hello".into(),
+            ..Default::default()
+        };
+        // The same message again under a new UID, the old one gone, with Nimbra not told.
+        let renumber = |key: &str| {
+            let (folder, _, uid) = parse_key(key).unwrap();
+            c.with(false, |x| {
+                Client::select(x, &folder)?;
+                let raw = x.session.uid_fetch(uid.to_string(), "BODY.PEEK[]")?;
+                let raw = raw.iter().next().unwrap().body().unwrap().to_vec();
+                x.session
+                    .append(&folder, &raw)
+                    .flag(::imap::types::Flag::Draft)
+                    .finish()?;
+                expunge_set(x, &uid.to_string())
+            })
+            .unwrap();
+        };
+        let subjects = || {
+            let (rows, _) = c.threads_page(View::Drafts, None, 30, None).unwrap();
+            let mut subjects: Vec<String> = rows.into_iter().map(|r| r.subject).collect();
+            subjects.sort();
+            subjects
+        };
+        c.save_draft(None, &draft("Other")).unwrap();
+
+        let first = c.save_draft(None, &draft("First")).unwrap();
+        renumber(&first.id);
+        // Listed under its new UID: the index no longer has the one it was saved under.
+        assert_eq!(subjects(), ["First", "Other"]);
+        let second = c.save_draft(Some(&first.id), &draft("Second")).unwrap();
+        assert_eq!(subjects(), ["Other", "Second"], "the earlier save was left");
+
+        renumber(&second.id);
+        assert_eq!(subjects(), ["Other", "Second"]);
+        c.delete_draft(&second.id).unwrap();
+        assert_eq!(subjects(), ["Other"], "the draft was left in Drafts");
+        // Gone already: nothing to do.
+        c.delete_draft(&second.id).unwrap();
+        assert_eq!(subjects(), ["Other"]);
     }
 
     /// The same mail twice in the inbox (imported again, or delivered twice), on a server

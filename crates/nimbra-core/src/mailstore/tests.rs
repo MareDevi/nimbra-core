@@ -770,6 +770,90 @@ fn a_mailbox_never_listed_opens_from_the_store_once_all_mail_is_filled() {
     remove_db(&db);
 }
 
+#[test]
+fn a_mailbox_adopted_while_mail_changes_lists_it_as_it_is_now() {
+    let db = MailStore::temp();
+    let now = now_ms();
+    let fake = Fake::new("me@example.com");
+    for n in 0..30 {
+        fake.add(Fake::thread(
+            &format!("t{n}"),
+            &["Label_1"],
+            now - n * 60_000,
+        ));
+    }
+    fake.add(Fake::thread("other", &["INBOX"], now - 90 * 60_000));
+    while backfill_step(&*fake, &db).unwrap() == Step::More {}
+    let name = stored_name(View::Label(0), Some("Label_1")).unwrap();
+    // The threads are picked on a reader...
+    let picked = db
+        .read(|c| adoption(c, &name, View::Label(0), Some("Label_1"), None))
+        .unwrap()
+        .unwrap();
+    assert_eq!(picked.members.len(), 30);
+    // ...then, before the write, one is moved out, one is deleted and one arrives.
+    fake.relabel("t0", &["INBOX"], &["Label_1"]).unwrap();
+    fake.threads.lock().unwrap().retain(|t| t.id != "t1");
+    fake.add(Fake::thread("new", &["Label_1"], now + 1_000));
+    changed(&fake, &["t0", "t1", "new"]);
+    sync(&*fake, &db, &[]).unwrap();
+    let named = name.clone();
+    let adopted = db
+        .write(move |tx| adopt(tx, &named, View::Label(0), Some("Label_1"), None, picked))
+        .unwrap();
+    assert!(adopted);
+    let rows = ids(&db
+        .page(View::Label(0), Some("Label_1"), None, 100)
+        .unwrap()
+        .rows);
+    assert_eq!(rows.len(), 29);
+    assert_eq!(rows[0], "new");
+    assert!(!rows.iter().any(|id| id == "t0" || id == "t1"));
+    remove_db(&db);
+}
+
+#[test]
+fn adopting_a_mailbox_only_asks_again_the_threads_kept_since_it_was_read() {
+    let db = MailStore::temp();
+    let now = now_ms();
+    let fake = Fake::new("me@example.com");
+    for n in 0..10 {
+        fake.add(Fake::thread(
+            &format!("t{n}"),
+            &["Label_1"],
+            now - n * 60_000,
+        ));
+    }
+    while backfill_step(&*fake, &db).unwrap() == Step::More {}
+    let name = stored_name(View::Label(0), Some("Label_1")).unwrap();
+    // A reader that picked none of them, and saw them kept long ago: the write lists
+    // only what the reader picked and what was kept since, never reading the rest.
+    db.write(|tx| {
+        tx.execute("UPDATE threads SET fetched_ms = 0", [])?;
+        tx.execute(
+            "UPDATE threads SET fetched_ms = ?1 WHERE id = 't3'",
+            [now_ms()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let picked = Adoption {
+        members: Vec::new(),
+        seen_ms: Some(CLOCK_SLACK_MS + 1),
+    };
+    let named = name.clone();
+    assert!(
+        db.write(move |tx| adopt(tx, &named, View::Label(0), Some("Label_1"), None, picked))
+            .unwrap()
+    );
+    let rows = ids(&db
+        .page(View::Label(0), Some("Label_1"), None, 100)
+        .unwrap()
+        .rows);
+    assert_eq!(rows, ["t3"]);
+    remove_db(&db);
+}
+
 /// An account's mail database opened beside its record store, where its labels are kept
 /// as the apps keep them.
 fn with_labels(labels: Vec<mail::Label>) -> (Store, Arc<MailStore>) {
@@ -1632,16 +1716,25 @@ fn attachment_flags_are_kept_until_the_thread_changes_and_an_older_database_gain
     assert_eq!(kept.rows[1].has_attachments, None);
     // Asked apart from the rows (as for Gmail), and kept: what is known, for kept threads.
     fake.threads.lock().unwrap()[1].has_attachments = Some(false);
+    fake.threads.lock().unwrap()[1].has_invite = Some(true);
     let ids: Vec<String> = ["t1", "t2", "elsewhere"].map(String::from).to_vec();
     let flags = attachment_flags(&*fake, Some(&db), View::Inbox, None, &ids, now_ms()).unwrap();
-    assert_eq!(flags, [Some(false), None, None]);
+    let files = |files, invite| mail::Attached { files, invite };
+    assert_eq!(
+        flags,
+        [
+            files(Some(false), Some(true)),
+            files(None, None),
+            files(None, None)
+        ]
+    );
     let kept = db.page(View::Inbox, None, None, 10).unwrap();
     assert_eq!(
         kept.rows
             .iter()
-            .map(|r| r.has_attachments)
+            .map(|r| (r.has_attachments, r.has_invite))
             .collect::<Vec<_>>(),
-        [Some(true), Some(false), None]
+        [(Some(true), None), (Some(false), Some(true)), (None, None)]
     );
     // Listed again without knowing, unchanged: what was known stays.
     fake.threads.lock().unwrap()[0].has_attachments = None;
@@ -1678,8 +1771,11 @@ fn attachment_flags_are_kept_until_the_thread_changes_and_an_older_database_gain
     let key = DbKey::from_bytes([3; 32]);
     {
         let old = connect(&path, &key, true).unwrap();
-        old.execute_batch("ALTER TABLE threads DROP COLUMN attachments;")
-            .unwrap();
+        old.execute_batch(
+            "ALTER TABLE threads DROP COLUMN attachments;
+             ALTER TABLE threads DROP COLUMN invite;",
+        )
+        .unwrap();
         let version: i32 = old
             .pragma_query_value(None, "user_version", |r| r.get(0))
             .unwrap();
@@ -1688,7 +1784,11 @@ fn attachment_flags_are_kept_until_the_thread_changes_and_an_older_database_gain
     let db = MailStore::open_at(&path, key).unwrap();
     let kept = db.page(View::Inbox, None, None, 10).unwrap();
     assert_eq!(kept.rows.len(), 3, "nothing kept is lost");
-    assert!(kept.rows.iter().all(|r| r.has_attachments.is_none()));
+    assert!(
+        kept.rows
+            .iter()
+            .all(|r| r.has_attachments.is_none() && r.has_invite.is_none())
+    );
     // Nothing is listed afresh for it: rows learn when they are shown and asked for.
     assert!(db.history().unwrap().is_some());
     attachment_flags(
@@ -2301,5 +2401,94 @@ fn a_running_write_says_where_it_was_handed_over() {
     go_on.send(()).unwrap();
     db.read(|_| Ok(())).unwrap();
     assert!(locked(&db.tickets.running).is_none());
+    remove_db(&db);
+}
+
+#[test]
+fn an_email_is_found_by_its_message_id_from_the_list_alone() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[("a", &["INBOX"], 1_000), ("b", &["INBOX"], 2_000)]);
+    fake.threads.lock().unwrap()[0].message_ids = vec!["<first@x>".into(), "<second@x>".into()];
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    for asked in ["<second@x>", " second@x ", "<first@x>"] {
+        assert_eq!(
+            db.find_message(asked).unwrap().as_deref(),
+            Some("a"),
+            "{asked}"
+        );
+    }
+    for not in ["<other@x>", "", "not one", "<SECOND@x>"] {
+        assert_eq!(db.find_message(not).unwrap(), None, "{not}");
+    }
+    // Listed again from a cache that kept no ids: the ones kept stay.
+    fake.threads.lock().unwrap()[0].message_ids.clear();
+    changed(&fake, &["a"]);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    assert_eq!(db.find_message("<first@x>").unwrap().as_deref(), Some("a"));
+    remove_db(&db);
+}
+
+#[test]
+fn an_email_is_found_by_its_message_id_from_the_conversation_kept() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[("a", &["INBOX"], 1_000)]);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    let mut old = fake.thread("a").unwrap().remove(0);
+    old.message_id = "<old@x>".into();
+    old.timestamp_ms -= 1;
+    let mut reply = fake.thread("a").unwrap().remove(0);
+    reply.message_id = "<reply@x>".into();
+    assert!(db.keep_thread("a", vec![old, reply]).unwrap());
+    // The latest message's and the one before it, though the list gave neither.
+    assert_eq!(db.find_message("<reply@x>").unwrap().as_deref(), Some("a"));
+    assert_eq!(db.find_message("<old@x>").unwrap().as_deref(), Some("a"));
+    remove_db(&db);
+}
+
+#[test]
+fn a_store_from_before_message_ids_finds_the_conversations_it_kept() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[("a", &["INBOX"], 1_000)]);
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    let mut message = fake.thread("a").unwrap().remove(0);
+    message.message_id = "<kept@x>".into();
+    assert!(db.keep_thread("a", vec![message]).unwrap());
+    // As an older version left it: no ids, never filled.
+    db.write(|tx| {
+        tx.execute("DELETE FROM message_ids", [])?;
+        tx.execute(
+            "DELETE FROM state WHERE key = ?1",
+            params![MESSAGE_IDS_FILLED],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(db.find_message("<kept@x>").unwrap(), None);
+    let path = db.path().to_path_buf();
+    db.close();
+    let db = Arc::new(MailStore::open_at(&path, DbKey::from_bytes([3; 32])).unwrap());
+    assert_eq!(db.find_message("<kept@x>").unwrap().as_deref(), Some("a"));
+    remove_db(&db);
+}
+
+#[test]
+fn a_row_names_its_latest_message_for_a_link() {
+    let db = MailStore::temp();
+    let fake = fake_with(&[("a", &["INBOX"], 1_000)]);
+    fake.threads.lock().unwrap()[0].message_ids = vec!["<first@x>".into(), "<latest@x>".into()];
+    page(&*fake, &db, View::Inbox, None, None, 10).unwrap();
+    // Read back from the store, before its messages are.
+    let row = db.page(View::Inbox, None, None, 10).unwrap().rows.remove(0);
+    assert_eq!(row.message_id(), Some("<latest@x>"));
+    assert_eq!(
+        db.thread("a").unwrap().unwrap().message_id(),
+        Some("<latest@x>")
+    );
+    // Once read, the latest message's own header.
+    let mut message = fake.thread("a").unwrap().remove(0);
+    message.message_id = "<read@x>".into();
+    assert!(db.keep_thread("a", vec![message]).unwrap());
+    let row = db.page(View::Inbox, None, None, 10).unwrap().rows.remove(0);
+    assert_eq!(row.message_id(), Some("<read@x>"));
     remove_db(&db);
 }

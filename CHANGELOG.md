@@ -7,6 +7,77 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ### Added
 - Microsoft accounts can use Graph to read, send and organize mail when the front end opts into Graph OAuth. Mail sync uses bounded per-folder delta requests with shared throttling and immutable message IDs. Legacy IMAP accounts remain supported.
 
+## [0.1.100] - 2026-12-19
+
+### Breaking
+- `mail::Summary` has a new field `message_ids` (`Vec<String>`, below): code that builds one as a struct literal adds `message_ids: Vec::new()`.
+
+### Added
+- Links to an email, as Apple Mail's `message://` ([desktop#716](https://github.com/nimbra-mail/desktop/discussions/716), [Links](docs/links.md)): `links::message_link(message_id)` writes `nimbra://message/<Message-ID>` (percent-encoded), `links::parse` reads it back (`Link::Message`), and `links::is_link` tells one. The Message-ID is the email's own, so a link holds through moves between folders, on every device and for every provider. `mail::normal_message_id` is the one form Message-IDs are kept and compared in (trimmed, in angle brackets).
+- The store finds an email by its Message-ID without the network (`MailStore::find_message`, the conversation's id): a new `message_ids` table, filled from what each provider already syncs for the list (`Summary::message_ids`: Gmail's `Message-ID` header, asked with the list's others; JMAP's `messageId`; the IMAP index's own) and from every message of a kept conversation, and the first time from the contents already kept (in SQL, so a large store opens as fast). `threads.message_id` keeps each row's latest, so `Row::message_id` names a row's email before its messages are read (`Row::latest_message_id`). A table and column older versions do not name, so the database still opens in them.
+- `Provider::find_message(message_id)`: the conversation with that email, asked of the server for mail the store has not listed (network, only reads). Gmail: one `threads.list` with `rfc822msgid:` (10 quota units). IMAP and Microsoft: the IMAP index, then `UID SEARCH HEADER Message-ID` in All Mail (Gmail's servers) or the Inbox, Sent and Archive, then the other folders, stopping at the first that has it. JMAP: one `Email/query` with a header filter. Not in the Swift or Kotlin API yet.
+- `testing::Fake` (with `test-support`) answers `Provider::find_message` from its threads' `message_ids`, as a server finds an email by its Message-ID, for the apps' tests of links.
+
+## [0.1.99] - 2026-12-19
+
+### Added
+- A picture beside the text in the text editor: a table of one row, the signature's own picture in the first cell and the text in the second, both `valign="middle"`, the picture's cell `padding-right:16px`. `clean_simple` keeps tables (with `border`, `cellpadding`, `cellspacing` and a cell's `valign`), and `fits_text_editor` takes a table only in this shape (one row, two cells, a kept picture in the first); any other still sends a signature to the HTML view.
+
+### Changed
+- `Settings::migrate` lays a picture kept the old way beside the text (`PicturePlacement::Beside`) out in that table, rather than on a line above the text as 0.1.98 did; one above the text stays on its own line.
+- A signature's own pictures (`nimbra-sig:`) are centred on their line of text: every clean writes them with `style="vertical-align:middle"` (in place of any style they came with), and `for_display_with` shows them so, so a line of text beside a logo stands in its middle in the editor, the Preview and the message sent.
+
+### Fixed
+- `signature::fits_text_editor` says yes to a signature with its own pictures (`nimbra-sig:`, with `alt`, `width`, `height` or `border`) in its text, as 0.1.98 puts them there: such a signature opened in the app's HTML view only, as if the text editor could not keep it. An image from the web still sends it to the HTML view. A picture's `width` may be a share of the message (`100%`), which every clean keeps.
+
+## [0.1.98] - 2026-12-19
+
+### Breaking
+- `signature::with_picture` is gone: a signature's picture now lives in its text (below). `signature::inline_picture(html, picture)` puts one kept the old way there, and `Signature::full_html` uses it for a signature not migrated yet. `backup::SignatureBackup` has a new field `pictures` (`Vec<String>`): code that builds one as a struct literal adds `pictures: Vec::new()` or `..Default::default()`.
+
+### Added
+- A signature's own pictures (`nimbra-sig:`, `signature_pictures`) can sit anywhere in its text, as many as it likes, for the text editor to place, move and size them ([desktop#752](https://github.com/nimbra-mail/desktop/discussions/752)). `clean_simple` keeps an `<img>` whose source is a kept picture, with its `alt`, `width` and `height`, and still drops any other image (from the web, `data:`, anything else), which stays for the HTML editor. `signature::pictures(html)` and `Signature::pictures()` give the ids a signature uses, and `Settings::forget_unused_pictures` counts them, so a picture in the text is never deleted as the app starts. Sending needs nothing new: `signature_pictures::embed` already carried every kept picture in the HTML as an inline part.
+- Backups carry the pictures a signature's text shows (`SignatureBackup::pictures`, each as it was kept, at most 10 brought back a signature), and another device keeps the same bytes (`signature_pictures::adopt`), so the text's addresses hold there. An earlier version reading such a file keeps the text and shows no picture.
+
+### Changed
+- `Settings::migrate` (on `load`) and restoring a backup put a picture kept the old way (`Signature::picture`, beside or above the text) into the text, on a line of its own at the start, at the size it was shown; `picture` is then empty. Files of earlier versions, with `picture`, still read.
+- A signature's picture is shown up to its own size: `signature::picture_size` no longer stops at half the picture's pixels, so a small logo (200×53, say) is no longer drawn at 27 points tall whatever size was chosen.
+- A server that offers only older encryption Nimbra doesn't use (TLS 1.0 or 1.1, CBC ciphers, or Diffie-Hellman key exchange without elliptic curves, `DHE`) no longer fails with a bare `received fatal alert: HandshakeFailure`: the error says the server's encryption is outdated and to ask the mail provider to update its TLS settings (`tls::handshake_error`, for IMAP and SMTP).
+
+## [0.1.97] - 2026-12-18
+
+### Breaking
+- `mailto::Mailto` has a new field `from` (`Option<String>`, below): code that builds one as a struct literal adds `from: None` or `..Default::default()`.
+
+### Added
+- `mailto::parse` reads `from=`, which RFC 6068 doesn't have, as the address a link asks to write from (`Mailto::from`, the first valid one), for scripts that start mail from one of several accounts (Thunderbird's `-compose from=`). The app decides whether to honour it: only from other apps, never from a link in mail, and only for one of the user's own addresses. The FFI's `MailtoDraft` doesn't carry it yet.
+
+## [0.1.96] - 2026-12-18
+
+### Fixed
+- IMAP: a connection whose replies fell out of step with its commands (a reply left unread, so each command read the one before it, `TagMismatch`) was kept and used again, and every action on it failed until the connection was dropped for another reason. A `TagMismatch` now counts as a broken connection (`broken`): it is dropped, a new one is opened, and the command is tried again where it would be after a lost connection.
+
+## [0.1.95] - 2026-12-18
+
+### Breaking
+- In the crate, `mail::Summary` and `listing::Row` have a new field `has_invite` (`Option<bool>`, below): code that builds one as a struct literal adds `has_invite: None`. `Provider::attachment_flags` and `mailstore::attachment_flags` return a `mail::Attached` (`files`, `invite`) for each thread instead of an `Option<bool>`, and `MailStore::keep_attachment_flags` takes them. The Swift and Kotlin API only gain (below).
+
+### Added
+- List rows say whether a thread carries a calendar invitation (`Summary::has_invite`, `Row::has_invite`, Swift `ThreadRow.hasInvite`, `nil` by default in its initializer), for a calendar on the row: a part named `.ics`, or a nameless `text/calendar` (or `application/ics`) part as Outlook and Exchange send one. IMAP reads it from the BODYSTRUCTURE it already fetches; messages indexed before this are looked at again from their BODYSTRUCTURE alone, at most 500 a folder a look, as when files were first read, and a thread is listed again only when its paperclip or calendar changes. JMAP reads each message's `attachments` with the rows, only their name and type. Gmail answers it with the files, apart from the rows: a `filename:ics` list of the same mailbox when any row has files, then for a thread on both lists its parts alone, no bodies (10 quota units each); a list or a look that fails leaves it not known, to be asked again. The store keeps it in a new nullable column `threads.invite`, added once on opening as `threads.attachments` was. Swift: `attachmentFacts(accountId:mailbox:threadIds:newestMs:)` (network) answers both for a run of rows, an `AttachmentFacts` (`files`, `invite`) each. `has:attachment` still finds an invitation. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- `Settings::add_sent_with_signature(account, line)`: a new account's first signature, `line` (the app's translation of "Sent with Nimbra") with "Nimbra" linked to nimbra.me, only when the account has no signature yet. For an app to call as it adds an account; one the person edits or deletes is never put back. Thanks, [kwinchester531](https://github.com/kwinchester531).
+- Accounts can be turned off and on again, keeping their sign-in, kept mail and settings: `accounts::turn_off` (never the last account on; the account shown moves to another) and `accounts::turn_on`, with `Settings::off_accounts` (their ids, beside `muted_accounts`), `Settings::is_off` and `Settings::on_accounts`, the accounts an app checks, lists, counts, notifies about and sends from. One turned off stays in `accounts`, so backups and an older version (which has it on) still see it. `default_account()` passes over one that is off; `accounts::remove` forgets the mark and turns the first account on when the last one on goes; a settings file is read with an account on. Not in the Swift API. Thanks, [kwinchester531](https://github.com/kwinchester531).
+
+### Changed
+- `has_attachments` (Swift `ThreadRow.hasAttachments`) leaves a calendar invitation out: a thread whose only file is an invitation has none, and shows its calendar (`has_invite`) instead of a paperclip. Rows kept before this are told apart as they are asked (Gmail) or looked at (IMAP) again.
+- Swift: `attachmentFlags(accountId:mailbox:threadIds:newestMs:)` is deprecated: it answers `attachmentFacts`'s `files` alone, and costs as much. Use `attachmentFacts`.
+
+### Fixed
+- `MailStore::page` / `page_of`: opening a mailbox never listed (adopting it from All Mail) read and sorted every kept thread inside one write, holding the database's writer for as long as that took: on a busy computer over two minutes, with every other write, and the app's lists, waiting behind it. The threads are now picked on a reader, and the write only adds them, asking again just those kept since the reader looked.
+- Linux: a process could crash with SIGSEGV as it exited while a `MailStore` writer was committing. OpenSSL's cleanup at exit freed the locks SQLCipher's encryption takes; OpenSSL is now initialized without it (`OPENSSL_INIT_NO_ATEXIT`) before the first database opens.
+- IMAP: Done, or a move out of a folder, on a conversation older than the folder's index reaches (the inbox's newest 300 messages, more as a list is paged) went nowhere: it was answered as gone, so the app counted it done and the conversation came back with the next look. The folder is now indexed further back, up to 3,000 more messages, until the conversation is found; past that, or once the whole folder is indexed, it is gone as before. Thanks, [nils-fl](https://github.com/nils-fl).
+- Proton Mail Bridge, and other servers that keep each message in one folder: Done on a mail of the user's own that came back to the inbox (a reply also sent to an address that forwards here) did nothing, and the mail was back at the next look. It is in Sent and in the inbox with one Message-ID, and the copy in Sent was taken for where it stays. The inbox's copy now moves to Archive. Thanks, [chrisonline](https://github.com/chrisonline).
+- Proton Mail Bridge: the draft of a sent message could stay in Drafts. Bridge gives a draft a new UID moments after it is saved, so the one deleted was no longer there. A draft Nimbra saved that is not under its UID any more is now found by its Message-ID, when it is sent, discarded or saved again. Thanks, [chrisonline](https://github.com/chrisonline).
+
 ## [0.1.94] - 2026-12-18
 
 ### Breaking

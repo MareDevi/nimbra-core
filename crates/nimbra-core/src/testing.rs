@@ -126,7 +126,9 @@ impl Fake {
             labels: labels.iter().map(|l| l.to_string()).collect(),
             message_labels: vec![labels.iter().map(|l| l.to_string()).collect()],
             senders: vec![format!("{id}@example.com")],
+            message_ids: Vec::new(),
             has_attachments: None,
+            has_invite: None,
             people: Vec::new(),
         }
     }
@@ -352,16 +354,17 @@ impl Provider for Fake {
         _label_id: Option<&str>,
         ids: &[String],
         _newest_ms: i64,
-    ) -> Result<Vec<Option<bool>>> {
+    ) -> Result<Vec<crate::mail::Attached>> {
         self.online()?;
         let threads = locked(&self.threads);
         Ok(ids
             .iter()
             .map(|id| {
-                threads
-                    .iter()
-                    .find(|t| &t.id == id)
-                    .and_then(|t| t.has_attachments)
+                let thread = threads.iter().find(|t| &t.id == id);
+                crate::mail::Attached {
+                    files: thread.and_then(|t| t.has_attachments),
+                    invite: thread.and_then(|t| t.has_invite),
+                }
             })
             .collect())
     }
@@ -466,6 +469,20 @@ impl Provider for Fake {
                 }
                 .into()
             })
+    }
+    /// The thread one of whose messages has this Message-ID (`Summary::message_ids`), as
+    /// a server finds it.
+    fn find_message(&self, message_id: &str) -> Result<Option<String>> {
+        let Some(id) = crate::mail::normal_message_id(message_id) else {
+            return Ok(None);
+        };
+        Ok(self
+            .threads
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|thread| thread.message_ids.contains(&id))
+            .map(|thread| thread.id.clone()))
     }
     fn thread(&self, id: &str) -> Result<Vec<Message>> {
         let summary = self.summary(id, false)?;

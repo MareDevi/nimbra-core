@@ -1620,6 +1620,19 @@ impl Client {
         Ok(self.list(view, label_id, count, None)?.next_page_token)
     }
 
+    /// The thread with the email whose Message-ID this is (`Provider::find_message`):
+    /// one `threads.list` searching `rfc822msgid:`, Spam and Trash included, asking for the
+    /// thread's id alone. 10 quota units, at foreground priority. Blocking (network).
+    pub fn find_message(&self, message_id: &str) -> Result<Option<String>> {
+        let Some(request) = find_request(message_id) else {
+            return Ok(None);
+        };
+        let listing: Listing = crate::quota::with(crate::quota::Priority::Foreground, || {
+            self.send(request, None)
+        })?;
+        Ok(listing.threads.into_iter().next().map(|thread| thread.id))
+    }
+
     /// How many threads Gmail's search finds for `query`, by the estimate `threads.list`
     /// gives with its first page (`resultSizeEstimate`): one request of one thread's id,
     /// 10 quota units, at foreground priority. `None` when Gmail gives no estimate; an
@@ -1660,8 +1673,63 @@ impl Client {
         self.send(scope.apply(request, None), None)
     }
 
-    /// Which threads of a run of listed rows have files attached (`Summary::has_attachments`),
-    /// as Gmail's `has:attachment` says (`Provider::attachment_flags`): one more
+    /// Which threads of a run of listed rows have files attached and invitations
+    /// (`Provider::attachment_flags`), as Gmail's `has:attachment` and `filename:ics` say
+    /// (`listed_with`): the second only when any has files, as Gmail counts an invitation's
+    /// calendar as a file, then the parts of each with both (`other_files`). A second list
+    /// that fails leaves the invitations not known, to be asked again, and keeps the files.
+    /// Blocking (network: 10 units a page or thread).
+    pub fn attachment_flags(
+        &self,
+        view: View,
+        label_id: Option<&str>,
+        page: &[String],
+        newest_ms: i64,
+    ) -> Result<Vec<Attached>> {
+        let files = self.listed_with("has:attachment", view, label_id, page, newest_ms)?;
+        let invites = if files.contains(&Some(true)) {
+            self.listed_with("filename:ics", view, label_id, page, newest_ms)
+                .unwrap_or_else(|_| vec![None; page.len()])
+        } else {
+            files.clone()
+        };
+        Ok(attached(page, files, invites, |id| {
+            self.other_files(id).ok()
+        }))
+    }
+
+    /// Whether a thread has files attached other than an invitation's calendar
+    /// (`Summary::has_attachments`), from its messages' part tree alone (`PART_TREE_DEPTH`
+    /// deep: types, names and headers, no bodies). Blocking (network: 10 units).
+    fn other_files(&self, id: &str) -> Result<bool> {
+        #[derive(Deserialize)]
+        struct Thread {
+            #[serde(default)]
+            messages: Vec<Message>,
+        }
+        #[derive(Deserialize)]
+        struct Message {
+            payload: Option<Part>,
+        }
+        if !is_id(id) {
+            bail!("unexpected thread id");
+        }
+        let fields = format!("messages(payload({}))", part_tree(PART_TREE_DEPTH));
+        let thread: Thread = self.send(
+            http()
+                .get(&format!("{API}/threads/{id}"))
+                .query("format", "full")
+                .query("fields", &fields),
+            None,
+        )?;
+        Ok(thread
+            .messages
+            .iter()
+            .filter_map(|m| m.payload.as_ref())
+            .any(|payload| other_file(payload, false)))
+    }
+
+    /// Which threads of a run of listed rows Gmail finds with `words`: one more
     /// `threads.list` of the same mailbox, threads dated up to a day past the newest row
     /// (`newest_ms`; a day, as Gmail may read a date in its own time zone), newest first as
     /// the rows are. No earlier bound: a thread whose only file came long before its latest
@@ -1669,10 +1737,10 @@ impl Client {
     /// among them after one that is: the rows are a run of the mailbox's threads in the
     /// same order), at most `ATTACHMENT_PAGES` pages of `ATTACHMENT_PAGE`. Each of `page`
     /// (their ids, in order): `Some(true)` when listed, `Some(false)` when the list was
-    /// read past the rows and it was not, else `None`. Blocking (network: 10 units a page,
-    /// as any list).
-    pub fn attachment_flags(
+    /// read past the rows and it was not, else `None`.
+    fn listed_with(
         &self,
+        words: &str,
         view: View,
         label_id: Option<&str>,
         page: &[String],
@@ -1685,7 +1753,7 @@ impl Client {
             return Ok(vec![None; page.len()]);
         };
         let before = newest_ms.div_euclid(1000) + DAY_SECONDS;
-        let words = format!("has:attachment before:{before}");
+        let words = format!("{words} before:{before}");
         page_with_files(page, |token| {
             let mut request = http()
                 .get(&format!("{API}/threads"))
@@ -3036,6 +3104,9 @@ impl Provider for Client {
     ) -> Result<Option<String>> {
         Client::page_after(self, view, label_id, count)
     }
+    fn find_message(&self, message_id: &str) -> Result<Option<String>> {
+        Client::find_message(self, message_id)
+    }
     fn search_count(&self, query: &str) -> Result<Option<SearchCount>> {
         Client::search_count(self, query)
     }
@@ -3051,7 +3122,7 @@ impl Provider for Client {
         label_id: Option<&str>,
         ids: &[String],
         newest_ms: i64,
-    ) -> Result<Vec<Option<bool>>> {
+    ) -> Result<Vec<Attached>> {
         Client::attachment_flags(self, view, label_id, ids, newest_ms)
     }
     fn thread(&self, id: &str) -> Result<Vec<Message>> {
@@ -3228,8 +3299,69 @@ impl Scope {
     }
 }
 
-/// `Client::attachment_flags` without the network: `list` gives each page of the
-/// `has:attachment` list after the one whose token it is given (`None`: the first).
+/// `Client::attachment_flags` without the network: each row's files and invitation from
+/// the `has:attachment` and `filename:ics` lists, and for one in both whether it has files
+/// other than the invitation, as `other` says (`Client::other_files`): `None` when its
+/// parts could not be read, not known rather than guessed, so it is asked again.
+fn attached(
+    page: &[String],
+    files: Vec<Option<bool>>,
+    invites: Vec<Option<bool>>,
+    mut other: impl FnMut(&str) -> Option<bool>,
+) -> Vec<Attached> {
+    page.iter()
+        .zip(files.into_iter().zip(invites))
+        .map(|(id, (files, invite))| Attached {
+            files: if files == Some(true) && invite == Some(true) {
+                other(id)
+            } else {
+                files
+            },
+            invite,
+        })
+        .collect()
+}
+
+/// How deep `Client::other_files` reads a message's parts: mixed, related, alternative and
+/// a forward's own, with room to spare.
+const PART_TREE_DEPTH: usize = 6;
+
+/// The `fields` of a part tree `depth` parts deep: each part's type, name and headers, never
+/// its body.
+fn part_tree(depth: usize) -> String {
+    let own = "mimeType,filename,headers";
+    if depth == 0 {
+        own.to_string()
+    } else {
+        format!("{own},parts({})", part_tree(depth - 1))
+    }
+}
+
+/// Whether a message's parts (`part_tree`) hold a file other than an invitation's calendar
+/// (`is_invite_file`), by the rule IMAP reads its parts with (`imap_mail::has_attachment`):
+/// a part with a file name, but not an image shown in the body (with a Content-ID, inline
+/// or in a multipart/related) nor an S/MIME signature. `related` when it sits in one.
+fn other_file(part: &Part, related: bool) -> bool {
+    let mime = part.mime_type.to_ascii_lowercase();
+    if mime.starts_with("multipart/") {
+        let related = mime == "multipart/related";
+        return part.parts.iter().any(|child| other_file(child, related));
+    }
+    let shown = part.header("Content-ID").is_some()
+        && (related
+            || part
+                .header("Content-Disposition")
+                .is_some_and(|d| d.trim_start().to_ascii_lowercase().starts_with("inline")));
+    let signature =
+        mime == "application/pkcs7-signature" || mime == "application/x-pkcs7-signature";
+    !part.filename.trim().is_empty()
+        && !shown
+        && !signature
+        && !is_invite_file(&part.filename, &part.mime_type)
+}
+
+/// `Client::listed_with` without the network: `list` gives each page of the list after the
+/// one whose token it is given (`None`: the first).
 fn page_with_files(
     page: &[String],
     mut list: impl FnMut(Option<&str>) -> Result<Listing>,
@@ -3270,10 +3402,10 @@ fn page_with_files(
         .collect())
 }
 
-/// Threads a page of `has:attachment` asks for (`Client::attachment_flags`).
+/// Threads a page of `has:attachment` (or `filename:ics`) asks for (`Client::listed_with`).
 const ATTACHMENT_PAGE: usize = 100;
-/// The most pages of `has:attachment` read for one run of rows: past them, what is not
-/// listed is left not known.
+/// The most pages of `has:attachment` (or `filename:ics`) read for one run of rows: past
+/// them, what is not listed is left not known.
 const ATTACHMENT_PAGES: usize = 2;
 const DAY_SECONDS: i64 = 24 * 60 * 60;
 
@@ -3721,6 +3853,8 @@ const METADATA: &[(&str, &str)] = &[
     ("metadataHeaders", "Date"),
     ("metadataHeaders", "Authentication-Results"),
     ("metadataHeaders", "Delivered-To"),
+    // Each message's, for links to it (`Summary::message_ids`).
+    ("metadataHeaders", "Message-ID"),
     (
         "fields",
         "id,messages(snippet,labelIds,internalDate,payload/headers)",
@@ -4082,8 +4216,14 @@ fn summary_of(thread: Thread, recipient: bool) -> Summary {
             .iter()
             .map(|m| address_of(m.header("From")).to_lowercase())
             .collect(),
+        message_ids: thread
+            .messages
+            .iter()
+            .filter_map(|m| crate::mail::normal_message_id(m.header("Message-ID")))
+            .collect(),
         // Not in the metadata: asked for a run of rows at a time (`Client::attachment_flags`).
         has_attachments: None,
+        has_invite: None,
         people: thread.messages.iter().map(met).collect(),
     }
 }
@@ -4163,6 +4303,22 @@ fn search_query(query: Option<&str>) -> Result<String> {
         bail!("Type something to search for.");
     }
     Ok(query.gmail(crate::query::today(), crate::query::midnight))
+}
+
+/// The search for the email with this Message-ID (`Client::find_message`): its thread's id
+/// alone, Spam and Trash included. `None` when it is not a Message-ID.
+fn find_request(message_id: &str) -> Option<crate::http::Request> {
+    let id = crate::mail::normal_message_id(message_id)?;
+    // Gmail's search takes it without its angle brackets.
+    let bare = &id[1..id.len() - 1];
+    Some(
+        http()
+            .get(&format!("{API}/threads"))
+            .query("maxResults", "1")
+            .query("includeSpamTrash", "true")
+            .query("fields", "threads(id)")
+            .query("q", &format!("rfc822msgid:{bare}")),
+    )
 }
 
 /// The request for a search's count: `threads.list` with the same `q` as the search's
@@ -4813,6 +4969,74 @@ mod tests {
     }
 
     #[test]
+    fn a_row_with_an_invitation_shows_a_paperclip_only_for_other_files() {
+        let (t, f) = (Some(true), Some(false));
+        let page: Vec<String> = ["a", "b", "c", "d", "e"].map(String::from).to_vec();
+        let mut asked = Vec::new();
+        let found = attached(
+            &page,
+            vec![t, t, t, f, None],
+            vec![t, t, f, f, None],
+            |id| {
+                asked.push(id.to_string());
+                match id {
+                    "a" => Some(false),
+                    _ => None,
+                }
+            },
+        );
+        let both = |files, invite| Attached { files, invite };
+        assert_eq!(
+            found,
+            [
+                // An invitation alone: its calendar only.
+                both(f, t),
+                // Its parts could not be read: not known, so asked again; never a paperclip.
+                both(None, t),
+                both(t, f),
+                both(f, f),
+                both(None, None),
+            ]
+        );
+        // Only the rows on both lists are looked at.
+        assert_eq!(asked, ["a", "b"]);
+        // The second list failed: the files stand, the invitations are not known.
+        let found = attached(&page[..2], vec![t, f], vec![None, None], |_| unreachable!());
+        assert_eq!(found, [both(t, None), both(f, None)]);
+    }
+
+    #[test]
+    fn a_threads_part_tree_tells_files_from_an_invitation_without_bodies() {
+        use serde_json::{Value, json};
+        assert_eq!(
+            part_tree(1),
+            "mimeType,filename,headers,parts(mimeType,filename,headers)"
+        );
+        assert!(!part_tree(PART_TREE_DEPTH).contains("body"));
+        let part = |json: Value| serde_json::from_value::<Part>(json).unwrap();
+        let text = json!({ "mimeType": "text/plain", "filename": "" });
+        let ics = json!({ "mimeType": "text/calendar", "filename": "invite.ics" });
+        let nameless = json!({ "mimeType": "text/calendar", "filename": "" });
+        let pdf = json!({ "mimeType": "application/pdf", "filename": "Agenda.pdf" });
+        let logo = json!({ "mimeType": "image/png", "filename": "image001.png",
+            "headers": [{ "name": "Content-ID", "value": "<image001.png@01DA>" }] });
+        let mixed =
+            |parts: Vec<Value>| part(json!({ "mimeType": "multipart/mixed", "parts": parts }));
+        // An invitation alone, named or as Outlook sends it: no other files.
+        assert!(!other_file(&mixed(vec![text.clone(), ics.clone()]), false));
+        assert!(!other_file(
+            &part(json!({ "mimeType": "multipart/alternative", "parts": [text, nameless] })),
+            false
+        ));
+        // Beside a PDF: the PDF is one.
+        assert!(other_file(&mixed(vec![ics.clone(), pdf]), false));
+        // A logo the body shows, in a multipart/related: not a file.
+        let related = json!({ "mimeType": "multipart/related", "parts": [
+            { "mimeType": "text/html", "filename": "" }, logo] });
+        assert!(!other_file(&mixed(vec![related, ics]), false));
+    }
+
+    #[test]
     fn a_page_s_files_come_from_one_list_read_past_the_page() {
         let (t, f) = (Some(true), Some(false));
         // Newer threads first (up to a day past the page), then the page's, then older: past
@@ -5014,6 +5238,28 @@ mod tests {
             elsewhere_query(["Blocked\" OR x"]),
             format!("{base} -label:blocked-or-x")
         );
+    }
+
+    #[test]
+    fn an_email_is_looked_for_by_its_message_id_alone() {
+        let request = find_request(" <CAF1+x@mail.gmail.com> ").unwrap();
+        assert_eq!(request.method(), "GET");
+        let url = request.request_url().unwrap();
+        assert!(url.path().ends_with("/gmail/v1/users/me/threads"));
+        assert_eq!(
+            url.query_pairs()
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect::<Vec<_>>(),
+            [
+                ("maxResults", "1"),
+                ("includeSpamTrash", "true"),
+                ("fields", "threads(id)"),
+                ("q", "rfc822msgid:CAF1+x@mail.gmail.com"),
+            ]
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+        );
+        // Not a Message-ID: nothing is asked.
+        assert!(find_request("not one").is_none());
     }
 
     #[test]
@@ -5604,7 +5850,9 @@ mod tests {
                 .map(|m| m.iter().map(|l| l.to_string()).collect())
                 .collect(),
             senders: Vec::new(),
+            message_ids: Vec::new(),
             has_attachments: None,
+            has_invite: None,
             people: Vec::new(),
         };
         let done = |messages: &[&[&str]]| View::Done.takes(&thread(messages), None);
@@ -5736,7 +5984,9 @@ mod tests {
                 .map(|m| m.iter().map(|l| l.to_string()).collect())
                 .collect(),
             senders: Vec::new(),
+            message_ids: Vec::new(),
             has_attachments: None,
+            has_invite: None,
             people: Vec::new(),
         };
         let takes = |view: View, messages: &[&[&str]]| view.takes(&thread(messages), None);

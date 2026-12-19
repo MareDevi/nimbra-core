@@ -288,12 +288,57 @@ pub struct SignatureBackup {
     pub html: String,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub shared: bool,
+    /// The kept pictures its text shows (`signature::pictures`), each in base64 as it was
+    /// kept: another device keeps the same bytes (`signature_pictures::adopt`), so the
+    /// text's `nimbra-sig:` addresses hold there too.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub pictures: Vec<String>,
+    /// A picture kept the old way (`Signature::picture`), from earlier versions' files.
     #[serde(deserialize_with = "lenient", skip_serializing_if = "Option::is_none")]
     pub picture: Option<PictureBackup>,
 }
 
-/// A signature's picture, carried in the file itself: another device keeps it again
-/// (`signature_pictures::add`, which checks and prepares it as a chosen file is).
+/// The most pictures a signature's backup brings back.
+const PICTURES_PER_SIGNATURE: usize = 10;
+
+/// A kept picture as a file carries it: its bytes in base64.
+fn encode_picture(id: &str) -> Option<String> {
+    use base64::Engine as _;
+    let (_, bytes) = crate::signature_pictures::load(id)?;
+    Some(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+/// A picture's bytes from a file, or `None` when they could not be a kept picture's.
+fn decode_picture(data: &str) -> Option<Vec<u8>> {
+    use base64::Engine as _;
+    if data.len() > crate::signature_pictures::MAX_BYTES.div_ceil(3) * 4 + 4 {
+        return None;
+    }
+    base64::engine::general_purpose::STANDARD
+        .decode(data.trim())
+        .ok()
+}
+
+impl SignatureBackup {
+    /// Keeps the file's pictures on this device. One that is not a picture this app would
+    /// have kept is left out, and the text's picture of it shows nothing.
+    fn restore_pictures(&self) {
+        self.restore_pictures_with(|bytes| {
+            crate::signature_pictures::adopt(bytes);
+        });
+    }
+
+    fn restore_pictures_with(&self, mut keep: impl FnMut(&[u8])) {
+        let pictures = self.pictures.iter().take(PICTURES_PER_SIGNATURE);
+        pictures
+            .filter_map(|data| decode_picture(data))
+            .for_each(|bytes| keep(&bytes));
+    }
+}
+
+/// A signature's picture kept the old way, carried in the file itself: another device
+/// keeps it again (`signature_pictures::add`, which checks and prepares it as a chosen
+/// file is).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PictureBackup {
@@ -305,27 +350,9 @@ pub struct PictureBackup {
 }
 
 impl PictureBackup {
-    fn of(picture: &SignaturePicture) -> Option<Self> {
-        use base64::Engine as _;
-        let (_, bytes) = crate::signature_pictures::load(&picture.id)?;
-        Some(Self {
-            data: base64::engine::general_purpose::STANDARD.encode(bytes),
-            alt: picture.alt.clone(),
-            placement: picture.placement,
-            size: picture.size,
-        })
-    }
-
     /// The picture kept on this device, or `None` when the file's is not one.
     fn restore(&self) -> Option<SignaturePicture> {
-        use base64::Engine as _;
-        if self.data.len() > crate::signature_pictures::MAX_BYTES.div_ceil(3) * 4 + 4 {
-            return None;
-        }
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(self.data.trim())
-            .ok()?;
-        let kept = crate::signature_pictures::add(&bytes).ok()?;
+        let kept = crate::signature_pictures::add(&decode_picture(&self.data)?).ok()?;
         Some(SignaturePicture {
             id: kept.id,
             width: kept.width,
@@ -499,9 +526,17 @@ pub struct Plan {
     pub missing: Vec<String>,
 }
 
-/// The file's bytes for `settings`, with `app` (what only the app keeps, by name).
+/// The file's bytes for `settings`, with `app` (what only the app keeps, by name). Accounts
+/// turned off go in as the others do, but not that they are off: that is this device's, as
+/// the account shown is, and an import turns no account on or off (it could otherwise turn
+/// off the one shown, or every one).
 pub fn export(settings: &Settings, app: BTreeMap<String, serde_json::Value>) -> Result<Vec<u8>> {
-    let default = settings.default_account();
+    // The one chosen, even while it is off.
+    let default = settings
+        .default_account
+        .as_deref()
+        .filter(|id| settings.accounts.iter().any(|a| a.id == *id))
+        .or_else(|| settings.default_account());
     let first = settings.accounts.first().map(|a| a.id.as_str());
     let accounts = settings
         .accounts
@@ -545,9 +580,14 @@ pub fn export(settings: &Settings, app: BTreeMap<String, serde_json::Value>) -> 
                     .map(|signature| SignatureBackup {
                         id: signature.id.clone(),
                         name: signature.name.clone(),
-                        html: signature.html.clone(),
+                        html: signature.full_html(),
                         shared: signature.shared,
-                        picture: signature.picture.as_ref().and_then(PictureBackup::of),
+                        pictures: signature
+                            .pictures()
+                            .iter()
+                            .filter_map(|id| encode_picture(id))
+                            .collect(),
+                        picture: None,
                     })
                     .collect(),
                 default_signature: settings.default_signature.get(id).cloned(),
@@ -714,14 +754,17 @@ impl Backup {
                     continue;
                 }
                 let id = settings.new_signature_id();
-                settings.signatures.push(Signature {
+                signature.restore_pictures();
+                let mut restored = Signature {
                     id: id.clone(),
                     account: owner.clone(),
                     name: crate::signature::clean_name(&signature.name),
                     html: crate::signature::clean(&signature.html),
                     shared: signature.shared,
                     picture: signature.picture.as_ref().and_then(PictureBackup::restore),
-                });
+                };
+                restored.inline_picture();
+                settings.signatures.push(restored);
                 ids.insert(signature.id.as_str(), id);
                 added += 1;
             }
@@ -985,6 +1028,37 @@ mod tests {
         assert_eq!(into.label_color("x2", "Work"), Some("#aa0000"));
         assert_eq!(into.sidebar_order["labels:x2"], ["Work", "Home"]);
         assert_eq!(into.default_account(), Some("x2"));
+    }
+
+    #[test]
+    fn an_account_turned_off_goes_in_the_backup_once_and_stays_off_here() {
+        let mut from = set_up();
+        assert!(crate::accounts::turn_off(&mut from, "b1"));
+        let backup = Backup::read(&export(&from, BTreeMap::new()).unwrap()).unwrap();
+        let emails: Vec<&str> = backup.accounts.iter().map(|a| a.email.as_str()).collect();
+        assert_eq!(emails, ["ana@example.com", "bo@example.com"]);
+        // Still the default chosen, though not while it is off.
+        assert!(backup.accounts[1].default);
+        // Imported here again: nothing is added, and it stays off.
+        let mut here = from.clone();
+        let plan = backup.apply(&mut here);
+        assert!(plan.added.is_empty() && plan.missing.is_empty());
+        let ids: Vec<&str> = here.accounts.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(ids, ["", "b1"]);
+        assert!(here.is_off("b1"));
+        assert_eq!(here.default_account(), Some(""));
+        // On another device it is on, with what was set up for it.
+        let mut into = Settings {
+            accounts: vec![
+                account("x1", "ana@example.com"),
+                account("x2", "bo@example.com"),
+            ],
+            ..Settings::default()
+        };
+        round_trip(&from, &mut into);
+        assert!(into.off_accounts.is_empty());
+        assert_eq!(into.default_account(), Some("x2"));
+        assert_eq!(into.label_color("x2", "Work"), Some("#aa0000"));
     }
 
     #[test]
@@ -1293,5 +1367,42 @@ mod tests {
         assert!(plan.added.is_empty());
         assert_eq!(plan.missing.len(), 5);
         assert!(into.accounts.is_empty());
+    }
+
+    #[test]
+    fn a_signatures_pictures_come_back_as_they_were_kept() {
+        use base64::Engine as _;
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let too_big = encode(&vec![0; crate::signature_pictures::MAX_BYTES + 1024]);
+        let mut pictures = vec![encode(b"logo"), "not base64!".into(), too_big];
+        pictures.extend((0..20).map(|n| encode(format!("p{n}").as_bytes())));
+        let backup = SignatureBackup {
+            pictures,
+            ..SignatureBackup::default()
+        };
+        let mut kept: Vec<Vec<u8>> = Vec::new();
+        backup.restore_pictures_with(|bytes| kept.push(bytes.to_vec()));
+        // The same bytes, so the text's addresses hold; what is not one is left out, and
+        // a file brings back no more than a signature could show.
+        assert_eq!(kept[0], b"logo");
+        assert_eq!(kept.len(), PICTURES_PER_SIGNATURE - 2);
+        assert!(kept.iter().all(|bytes| bytes.len() < 16));
+    }
+
+    #[test]
+    fn a_file_from_before_inline_pictures_still_reads() {
+        let old = br#"{"id":"s1","name":"Work","html":"<p>Ana</p>","picture":{"data":"AAAA","alt":"Logo","placement":"beside","size":"large"}}"#;
+        let signature: SignatureBackup = serde_json::from_slice(old).unwrap();
+        assert!(signature.pictures.is_empty());
+        let picture = signature.picture.unwrap();
+        assert_eq!(
+            (picture.alt.as_str(), picture.size),
+            ("Logo", PictureSize::Large)
+        );
+        // And a file with pictures, read by this version.
+        let new = br#"{"id":"s1","name":"Work","html":"<p>Ana</p>","pictures":["AAAA"]}"#;
+        let signature: SignatureBackup = serde_json::from_slice(new).unwrap();
+        assert_eq!(signature.pictures, vec!["AAAA".to_string()]);
+        assert!(signature.picture.is_none());
     }
 }

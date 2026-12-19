@@ -483,18 +483,20 @@ impl MailStore {
         self.value(HISTORY)
     }
 
-    /// Keeps whether threads have files attached (`Summary::has_attachments`), as
-    /// `attachment_flags` found, for those the store keeps; the others are left alone.
-    /// Blocking (disk).
-    pub fn keep_attachment_flags(&self, flags: Vec<(String, bool)>) -> Result<()> {
+    /// Keeps whether threads have files attached and invitations (`Summary::has_attachments`,
+    /// `Summary::has_invite`), as `attachment_flags` found, for those the store keeps; the
+    /// others, and what was not found, are left alone. Blocking (disk).
+    pub fn keep_attachment_flags(&self, flags: Vec<(String, mail::Attached)>) -> Result<()> {
         if flags.is_empty() {
             return Ok(());
         }
         self.write(move |tx| {
-            let mut statement =
-                tx.prepare_cached("UPDATE threads SET attachments = ?2 WHERE id = ?1")?;
-            for (id, has) in &flags {
-                statement.execute(params![id, has])?;
+            let mut statement = tx.prepare_cached(
+                "UPDATE threads SET attachments = coalesce(?2, attachments),
+                   invite = coalesce(?3, invite) WHERE id = ?1",
+            )?;
+            for (id, found) in &flags {
+                statement.execute(params![id, found.files, found.invite])?;
             }
             Ok(())
         })
@@ -544,17 +546,24 @@ impl MailStore {
             |name: String| self.read(move |db| stored_page(db, &name, view, after, count, shared));
         let stored = read(name.clone())?;
         // Only a mailbox that can be adopted takes a write (Trash, Spam, Sent and Drafts
-        // are opened often and never are).
+        // are opened often and never are). Its threads are picked on a reader first, so
+        // the write holds the writer only to add them: on a busy computer a long write
+        // keeps every other one waiting, and the lists with them.
         if after.is_none()
             && stored.rows.is_empty()
             && stored.at_edge
             && in_all_mail(view)
             && !names_recipient(view)
         {
-            let label_id = label_id.map(String::from);
-            let named = name.clone();
-            if self.write(move |tx| adopt(tx, &named, view, label_id.as_deref(), shared))? {
-                return read(name);
+            let picked = self.read(|db| adoption(db, &name, view, label_id, shared))?;
+            if let Some(picked) = picked {
+                let label = label_id.map(String::from);
+                let named = name.clone();
+                if self
+                    .write(move |tx| adopt(tx, &named, view, label.as_deref(), shared, picked))?
+                {
+                    return read(name);
+                }
             }
         }
         Ok(stored)
@@ -573,6 +582,26 @@ impl MailStore {
             .iter()
             .find(|l| Some(l.id.as_str()) == label_id)?;
         Some(label.shared.is_some())
+    }
+
+    /// The kept thread that holds the email with this Message-ID (`links`): its id, a
+    /// thread's even when the email was kept as a row of its own (`mail::thread_of_row`),
+    /// the newest when several have it. `None` when no kept row or contents name it, or it
+    /// is not a Message-ID. Blocking (disk), never the network.
+    pub fn find_message(&self, message_id: &str) -> Result<Option<String>> {
+        let Some(id) = mail::normal_message_id(message_id) else {
+            return Ok(None);
+        };
+        let found: Option<String> = self.read(move |db| {
+            Ok(db
+                .prepare_cached(
+                    "SELECT t.id FROM message_ids m JOIN threads t ON t.rowid = m.thread
+                     WHERE m.message_id = ?1 ORDER BY t.timestamp_ms DESC LIMIT 1",
+                )?
+                .query_row(params![id], |row| row.get(0))
+                .optional()?)
+        })?;
+        Ok(found.map(|row| mail::thread_of_row(&row).to_string()))
     }
 
     /// A thread as kept: its row, with its messages when they are kept and still current.
@@ -924,6 +953,11 @@ fn connect(path: &Path, key: &DbKey, writer: bool) -> Result<Connection> {
     let flags = OpenFlags::SQLITE_OPEN_READ_WRITE
         | OpenFlags::SQLITE_OPEN_CREATE
         | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    // Before SQLCipher first calls into OpenSSL (on Linux, the libcrypto it shares with
+    // S/MIME): initialized without OpenSSL's cleanup at exit, which frees its locks while
+    // the writer threads may still be committing, and a commit then crashes the process
+    // as it ends.
+    openssl::init();
     let connection =
         Connection::open_with_flags(path, flags).context("opening the mail database")?;
     let hex: String = key.bytes().iter().map(|b| format!("{b:02x}")).collect();
@@ -1026,6 +1060,7 @@ fn migrate(connection: &mut Connection) -> Result<()> {
            brand_domain TEXT,
            authenticity TEXT,
            attachments INTEGER,
+           invite INTEGER,
            recipient TEXT,
            recipient_address TEXT,
            subject TEXT NOT NULL,
@@ -1088,8 +1123,9 @@ const LEFT_SPAM_AND_TRASH: &str = "left_spam_and_trash";
 /// Fixes, once, what earlier versions kept wrongly. A flag in `state` rather than a schema
 /// version, so a database tidied this way still opens in those versions.
 fn tidy(connection: &mut Connection) -> Result<()> {
-    keep_attachments(connection)?;
+    keep_columns(connection)?;
     keep_listed(connection)?;
+    keep_message_ids(connection)?;
     forget_misnamed(connection)?;
     if get_value::<bool>(connection, LEFT_SPAM_AND_TRASH)?.is_some() {
         return Ok(());
@@ -1131,18 +1167,30 @@ fn forget_misnamed(connection: &mut Connection) -> Result<()> {
     Ok(())
 }
 
-/// Adds `threads.attachments` (`Summary::has_attachments`: 1, 0, or NULL when not known) to
-/// a database made before it was, once. A column older versions do not name, so the
-/// database still opens in them. Rows kept before it are NULL until an app asks for them
-/// (`attachment_flags`), as it does for any row shown that does not know.
-fn keep_attachments(connection: &mut Connection) -> Result<()> {
-    let has: bool = connection.query_row(
-        "SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = 'attachments'",
-        [],
-        |row| row.get(0),
-    )?;
-    if !has {
-        connection.execute("ALTER TABLE threads ADD COLUMN attachments INTEGER", [])?;
+/// Adds to a database made before them, once, the `threads` columns that came later:
+/// `attachments` and `invite` (`Summary::has_attachments`, `Summary::has_invite`: 1, 0, or
+/// NULL when not known), and `message_id` (the latest message's Message-ID, from
+/// `Summary::message_ids`, for a link to the row). Columns older versions do not name, so
+/// the database still opens in them. Rows kept before them are NULL: the flags until an app
+/// asks for them (`attachment_flags`), as it does for any row shown that does not know;
+/// the Message-ID until the row is listed again.
+fn keep_columns(connection: &mut Connection) -> Result<()> {
+    for (column, kind) in [
+        ("attachments", "INTEGER"),
+        ("invite", "INTEGER"),
+        ("message_id", "TEXT"),
+    ] {
+        let has: bool = connection.query_row(
+            "SELECT count(*) > 0 FROM pragma_table_info('threads') WHERE name = ?1",
+            [column],
+            |row| row.get(0),
+        )?;
+        if !has {
+            connection.execute(
+                &format!("ALTER TABLE threads ADD COLUMN {column} {kind}"),
+                [],
+            )?;
+        }
     }
     Ok(())
 }
@@ -1161,6 +1209,64 @@ fn keep_listed(connection: &mut Connection) -> Result<()> {
          ) WITHOUT ROWID;
          CREATE INDEX IF NOT EXISTS listed_time ON listed (timestamp_ms DESC);",
     )?;
+    Ok(())
+}
+
+/// The state key marking `message_ids` filled from the contents kept before it was.
+const MESSAGE_IDS_FILLED: &str = "message_ids_filled";
+
+/// Adds the `message_ids` table (`MailStore::find_message`): each kept message's
+/// Message-ID and the row it is in, filled as rows and contents are kept (`put_message_ids`).
+/// A table older versions do not name, so the database still opens in them; its rows go
+/// with their thread's. The first time, it is filled from the contents already kept, in
+/// SQL (reading them in Rust would hold the opening up on a large store).
+fn keep_message_ids(connection: &mut Connection) -> Result<()> {
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS message_ids (
+           message_id TEXT NOT NULL,
+           thread INTEGER NOT NULL REFERENCES threads (rowid) ON DELETE CASCADE,
+           PRIMARY KEY (message_id, thread)
+         ) WITHOUT ROWID;
+         CREATE INDEX IF NOT EXISTS message_ids_thread ON message_ids (thread);",
+    )?;
+    // Each message's header in the kept contents (`Content`): the latest's, the earlier
+    // ones' and those set aside. Only what reads as a Message-ID (in angle brackets, no
+    // space), trimmed as `mail::normal_message_id` keeps them.
+    once(
+        connection,
+        MESSAGE_IDS_FILLED,
+        "INSERT OR IGNORE INTO message_ids (message_id, thread)
+         SELECT id, thread FROM (
+           SELECT trim(json_extract(CAST(data AS TEXT), '$.header.message_id')) AS id,
+             thread FROM contents WHERE json_valid(CAST(data AS TEXT))
+           UNION ALL
+           SELECT trim(json_extract(e.value, '$.header.message_id')), c.thread
+             FROM contents c, json_each(CAST(c.data AS TEXT), '$.earlier') e
+             WHERE json_valid(CAST(c.data AS TEXT))
+           UNION ALL
+           SELECT trim(json_extract(e.value, '$.header.message_id')), c.thread
+             FROM contents c, json_each(CAST(c.data AS TEXT), '$.aside') e
+             WHERE json_valid(CAST(c.data AS TEXT))
+         )
+         WHERE id LIKE '<%>' AND length(id) BETWEEN 3 AND 998 AND instr(id, ' ') = 0
+           AND instr(substr(id, 2, length(id) - 2), '<') = 0
+           AND instr(substr(id, 2, length(id) - 2), '>') = 0",
+    )
+}
+
+/// Keeps `ids` (Message-IDs, put in `mail::normal_message_id`'s form here) as the
+/// messages of row `rowid`. Ids kept before stay: a row written again with fewer (from a
+/// cache that kept none) loses none, and a thread that goes takes its ids with it.
+fn put_message_ids<'a>(
+    tx: &Transaction,
+    rowid: i64,
+    ids: impl IntoIterator<Item = &'a str>,
+) -> Result<()> {
+    let mut insert = tx
+        .prepare_cached("INSERT OR IGNORE INTO message_ids (message_id, thread) VALUES (?1, ?2)")?;
+    for id in ids.into_iter().filter_map(mail::normal_message_id) {
+        insert.execute(params![id, rowid])?;
+    }
     Ok(())
 }
 
@@ -1459,6 +1565,21 @@ struct Mailbox {
 }
 
 impl Mailbox {
+    /// A mailbox not kept yet: nothing of it known.
+    fn new(name: &str, view: View, label_id: Option<&str>) -> Self {
+        Mailbox {
+            messages: lists_messages(name),
+            name: name.to_string(),
+            view,
+            label_id: label_id.map(String::from),
+            edge: None,
+            next_page: None,
+            complete: false,
+            stale: false,
+            at_window: false,
+        }
+    }
+
     fn takes(&self, summary: &Summary) -> bool {
         mail::is_message_row(&summary.id) == self.messages
             && self.view.takes(summary, self.label_id.as_deref())
@@ -1507,34 +1628,8 @@ fn add_mailbox(
     view: View,
     label_id: Option<&str>,
 ) -> Result<Mailbox> {
-    tx.execute(
-        "INSERT OR IGNORE INTO mailboxes (name, view, label_id, listed_ms) VALUES (?1, ?2, ?3, ?4)",
-        params![name, view.number() as i64, label_id, now_ms()],
-    )?;
-    let added = Mailbox {
-        messages: lists_messages(name),
-        name: name.to_string(),
-        view,
-        label_id: label_id.map(String::from),
-        edge: None,
-        next_page: None,
-        complete: false,
-        stale: false,
-        at_window: false,
-    };
-    // A label's threads all carry it: only those are read (a store can hold tens of
-    // thousands), then each is asked as any other.
-    // A list of messages takes message rows alone, and a list of conversations none.
-    let label = matches!(view, View::Label(_)).then_some(label_id).flatten();
-    let mut every = tx.prepare(&format!(
-        "SELECT {COLUMNS} FROM threads t LEFT JOIN contents c ON 0
-         WHERE {} AND (?1 IS NULL OR EXISTS (SELECT 1 FROM json_each(t.labels) WHERE value = ?1))",
-        rows_of(added.messages)
-    ))?;
-    let threads = every
-        .query_map(params![label], read_stored)?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    for kept in threads {
+    let added = insert_mailbox(tx, name, view, label_id)?;
+    for kept in kept_for(tx, &added, None)? {
         if added.takes(&kept.summary) {
             tx.execute(
                 "INSERT OR IGNORE INTO members (mailbox, thread, timestamp_ms) VALUES (?1, ?2, ?3)",
@@ -1545,33 +1640,153 @@ fn add_mailbox(
     Ok(added)
 }
 
+/// The row of a mailbox starting to be kept, with none of its threads listed yet.
+fn insert_mailbox(
+    tx: &Transaction,
+    name: &str,
+    view: View,
+    label_id: Option<&str>,
+) -> Result<Mailbox> {
+    tx.execute(
+        "INSERT OR IGNORE INTO mailboxes (name, view, label_id, listed_ms) VALUES (?1, ?2, ?3, ?4)",
+        params![name, view.number() as i64, label_id, now_ms()],
+    )?;
+    Ok(Mailbox::new(name, view, label_id))
+}
+
+/// The kept threads a mailbox may take (each still to be asked, `Mailbox::takes`): of its
+/// kind of row, and of its label for a label's. With `since`, every one of its kind kept
+/// at or after it (`fetched_ms`), with the label or not: one taken out of the label since
+/// must be found to come out of the mailbox.
+fn kept_for(db: &Connection, kept: &Mailbox, since: Option<i64>) -> Result<Vec<Kept>> {
+    // A label's threads all carry it: only those are read (a store can hold tens of
+    // thousands), then each is asked as any other.
+    // A list of messages takes message rows alone, and a list of conversations none.
+    let label = matches!(kept.view, View::Label(_))
+        .then_some(kept.label_id.as_deref())
+        .flatten()
+        .filter(|_| since.is_none());
+    let mut every = db.prepare(&format!(
+        "SELECT {COLUMNS} FROM threads t LEFT JOIN contents c ON 0
+         WHERE {} AND (?1 IS NULL OR EXISTS (SELECT 1 FROM json_each(t.labels) WHERE value = ?1))
+           AND (?2 IS NULL OR t.fetched_ms >= ?2)",
+        rows_of(kept.messages)
+    ))?;
+    let threads = every
+        .query_map(params![label, since], read_stored)?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(threads)
+}
+
+/// The threads a mailbox never listed starts with, picked on a reader (`adoption`) so the
+/// write that adopts it (`adopt`) only adds them.
+struct Adoption {
+    /// The kept threads it takes, as the reader saw them.
+    members: Vec<i64>,
+    /// The latest a thread the reader saw was kept (`fetched_ms`). Writes go one after
+    /// the other, each stamping its threads as it runs, so any thread kept after the
+    /// reader looked is stamped at or after it, and is asked again in the write.
+    seen_ms: Option<i64>,
+}
+
+/// How far back from `Adoption::seen_ms` the write asks again: a clock set back a little
+/// (by the network's time) must not hide a thread kept meanwhile.
+const CLOCK_SLACK_MS: i64 = 5 * 60 * 1000;
+
+/// Whether a mailbox can be adopted (`adopt`): never listed, part of All Mail
+/// (`borrows_all_mail`), and the fill has that All Mail down to the window. That All
+/// Mail when it can.
+fn adoptable(
+    db: &Connection,
+    name: &str,
+    view: View,
+    label_id: Option<&str>,
+    shared: Option<bool>,
+) -> Result<Option<Mailbox>> {
+    if names_recipient(view)
+        || mailbox(db, name)?.is_some()
+        || !borrows_all_mail(db, view, name, label_id, shared)?
+    {
+        return Ok(None);
+    }
+    let Some(all) = mailbox(db, &all_mail_of(lists_messages(name)))? else {
+        return Ok(None);
+    };
+    Ok(down_to_window(db, &all)?.then_some(all))
+}
+
+/// Picks what a mailbox never listed would start with (`adopt`), when it can be adopted.
+/// Reads every kept thread of its kind: on a reader, never the writer.
+fn adoption(
+    db: &Connection,
+    name: &str,
+    view: View,
+    label_id: Option<&str>,
+    shared: Option<bool>,
+) -> Result<Option<Adoption>> {
+    if adoptable(db, name, view, label_id, shared)?.is_none() {
+        return Ok(None);
+    }
+    let seen_ms: Option<i64> =
+        db.query_row("SELECT max(fetched_ms) FROM threads", [], |r| r.get(0))?;
+    let wanted = Mailbox::new(name, view, label_id);
+    let members = kept_for(db, &wanted, None)?
+        .into_iter()
+        .filter(|kept| wanted.takes(&kept.summary))
+        .map(|kept| kept.rowid)
+        .collect();
+    Ok(Some(Adoption { members, seen_ms }))
+}
+
 /// Starts keeping a mailbox never listed from what the store has, as far down as All
-/// Mail, when it is part of All Mail (`borrows_all_mail`) and the fill has All Mail down
-/// to the window: it opens without the server, and `sync` keeps it up to date. A list of
-/// messages one by one (`stored_messages_name`) is adopted so from the messages' All Mail.
-/// Whether it did.
+/// Mail, when it can be adopted (`adoptable`): it opens without the server, and `sync`
+/// keeps it up to date. A list of messages one by one (`stored_messages_name`) is adopted
+/// so from the messages' All Mail. Its threads are those `adoption` picked, with any kept
+/// since asked again, so the writer never reads the whole store. Whether it did.
 fn adopt(
     tx: &Transaction,
     name: &str,
     view: View,
     label_id: Option<&str>,
     shared: Option<bool>,
+    picked: Adoption,
 ) -> Result<bool> {
-    if names_recipient(view)
-        || mailbox(tx, name)?.is_some()
-        || !borrows_all_mail(tx, view, name, label_id, shared)?
-    {
-        return Ok(false);
-    }
-    let Some(all) = mailbox(tx, &all_mail_of(lists_messages(name)))? else {
+    let Some(all) = adoptable(tx, name, view, label_id, shared)? else {
         return Ok(false);
     };
-    if !down_to_window(tx, &all)? {
-        return Ok(false);
+    let added = insert_mailbox(tx, name, view, label_id)?;
+    // A thread gone since the reader looked is not listed.
+    let mut listing = tx.prepare_cached(
+        "INSERT OR IGNORE INTO members (mailbox, thread, timestamp_ms)
+         SELECT ?1, rowid, timestamp_ms FROM threads WHERE rowid = ?2",
+    )?;
+    for rowid in picked.members {
+        listing.execute(params![name, rowid])?;
     }
-    add_mailbox(tx, name, view, label_id)?;
+    // Kept since (or the store had none): listed as they are now, in or out.
+    let since = picked.seen_ms.map(|seen| seen - CLOCK_SLACK_MS);
+    place_in(tx, &added, &kept_for(tx, &added, since)?)?;
     set_edge(tx, name, all.edge, None, all.complete, all.at_window)?;
     Ok(true)
+}
+
+/// Lists each of `threads` in `kept` when it belongs there, and takes it out when not.
+fn place_in(tx: &Transaction, kept: &Mailbox, threads: &[Kept]) -> Result<()> {
+    for thread in threads {
+        if kept.takes(&thread.summary) {
+            tx.execute(
+                "INSERT INTO members (mailbox, thread, timestamp_ms) VALUES (?1, ?2, ?3)
+                 ON CONFLICT DO UPDATE SET timestamp_ms = excluded.timestamp_ms",
+                params![kept.name, thread.rowid, thread.summary.timestamp_ms],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM members WHERE mailbox = ?1 AND thread = ?2",
+                params![kept.name, thread.rowid],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Whether the store has all of a kept mailbox, or all of it down to the window (and the
@@ -1782,7 +1997,8 @@ fn prune_listed(tx: &Transaction) -> Result<()> {
 const COLUMNS: &str = "t.rowid, t.id, t.sender, t.sender_address, t.brand_domain, t.recipient,
     t.recipient_address, t.subject, t.snippet, t.timestamp_ms, t.message_count, t.unread,
     t.starred, t.labels, t.message_labels, t.senders, t.history,
-    c.snippet, c.message_count, c.data, c.html, t.authenticity, t.attachments";
+    c.snippet, c.message_count, c.data, c.html, t.authenticity, t.attachments, t.invite,
+    t.message_id";
 
 /// How `threads.authenticity` keeps it (NULL, for rows kept before it was, is `Unknown`).
 fn authenticity_text(authenticity: mail::Authenticity) -> Option<&'static str> {
@@ -1838,7 +2054,11 @@ fn read_stored(row: &rusqlite::Row) -> rusqlite::Result<Kept> {
             labels: json(row.get(13)?),
             message_labels: json(row.get(14)?),
             senders: json(row.get(15)?),
+            // The latest message's alone (`threads.message_id`); every message's is in
+            // `message_ids`, for `find_message`.
+            message_ids: row.get::<_, Option<String>>(24)?.into_iter().collect(),
             has_attachments: row.get::<_, Option<i64>>(22)?.map(|n| n != 0),
+            has_invite: row.get::<_, Option<i64>>(23)?.map(|n| n != 0),
             people: Vec::new(),
         },
         recipient,
@@ -1906,8 +2126,10 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
     let rowid: i64 = tx.query_row(
         "INSERT INTO threads (id, sender, sender_address, brand_domain, recipient,
            recipient_address, subject, snippet, timestamp_ms, message_count, unread, starred,
-           labels, message_labels, senders, fetched_ms, authenticity, attachments)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+           labels, message_labels, senders, fetched_ms, authenticity, attachments,
+           invite, message_id)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18,
+           ?19, ?20)
          ON CONFLICT (id) DO UPDATE SET
            sender = excluded.sender, sender_address = excluded.sender_address,
            brand_domain = excluded.brand_domain, authenticity = excluded.authenticity,
@@ -1921,7 +2143,12 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
            attachments = CASE
              WHEN excluded.timestamp_ms <> timestamp_ms
                OR excluded.message_count <> message_count THEN excluded.attachments
-             ELSE coalesce(excluded.attachments, attachments) END
+             ELSE coalesce(excluded.attachments, attachments) END,
+           invite = CASE
+             WHEN excluded.timestamp_ms <> timestamp_ms
+               OR excluded.message_count <> message_count THEN excluded.invite
+             ELSE coalesce(excluded.invite, invite) END,
+           message_id = coalesce(excluded.message_id, message_id)
          RETURNING rowid",
         params![
             summary.id,
@@ -1942,6 +2169,11 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
             now_ms(),
             authenticity_text(summary.authenticity),
             summary.has_attachments,
+            summary.has_invite,
+            summary
+                .message_ids
+                .last()
+                .and_then(|id| mail::normal_message_id(id)),
         ],
         |row| row.get(0),
     )?;
@@ -1953,6 +2185,7 @@ fn put_thread(tx: &Transaction, summary: &Summary, recipient: Option<(&str, &str
         "UPDATE members SET timestamp_ms = ?2 WHERE thread = ?1",
         params![rowid, summary.timestamp_ms],
     )?;
+    put_message_ids(tx, rowid, summary.message_ids.iter().map(String::as_str))?;
     index(tx, rowid)?;
     Ok(rowid)
 }
@@ -2102,6 +2335,10 @@ fn put_content(tx: &Transaction, id: &str, content: &Content, html: Option<&str>
             now_ms()
         ],
     )?;
+    let headers = std::iter::once(&content.header)
+        .chain(content.earlier.iter().map(|e| &e.header))
+        .chain(content.aside.iter().map(|e| &e.header));
+    put_message_ids(tx, kept.rowid, headers.map(|h| h.message_id.as_str()))?;
     index(tx, kept.rowid)?;
     Ok(true)
 }

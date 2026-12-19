@@ -119,6 +119,11 @@ const KEPT: &[&str] = &[
     "th",
 ];
 
+/// How a signature's own pictures (`signature_pictures`) stand on a line of text: the
+/// text beside one centred on it, in every form the signature takes (kept, shown, sent),
+/// whatever style it came with.
+const PICTURE_STYLE: &str = "vertical-align:middle";
+
 /// What the formatted text editor (`editor.html`) keeps: a signature made only of these can
 /// be edited there without losing anything.
 const SIMPLE: &[&str] = &[
@@ -144,7 +149,23 @@ const SIMPLE: &[&str] = &[
     "h3",
     "pre",
     "code",
+    // Only the signature's own pictures (`signature_pictures`): see `open_tag`.
+    "img",
+    // Only a picture beside the text (`beside`): see `fits_text_editor`.
+    "table",
+    "tbody",
+    "tr",
+    "td",
 ];
+
+/// A picture beside the text, as the text editor lays it out (`editor.html`): a table of
+/// one row, the picture in the first cell, the text in the second, centred on each other.
+/// The only table the text editor keeps (`fits_text_editor`).
+fn beside(picture: &str, text: &str) -> String {
+    format!(
+        "<table border=\"0\" cellpadding=\"0\" cellspacing=\"0\"><tbody><tr><td valign=\"middle\" style=\"padding-right:16px\">{picture}</td><td valign=\"middle\">{text}</td></tr></tbody></table>"
+    )
+}
 
 /// Kept in a forwarded message as well (`Profile::Message`): table columns and captions.
 const MESSAGE_KEPT: &[&str] = &["colgroup", "col", "caption"];
@@ -375,6 +396,11 @@ pub fn for_display_with(html: &str, image: impl Fn(&str) -> Option<String>) -> S
                         out.push_str(&format!(" {attr_name}=\"{value}\""));
                     }
                 }
+                if attr("data-src")
+                    .is_some_and(|src| crate::signature_pictures::id_of(&src).is_some())
+                {
+                    out.push_str(&format!(" style=\"{PICTURE_STYLE}\""));
+                }
                 out.push('>');
             }
             _ => out.push_str(placeholder),
@@ -385,9 +411,8 @@ pub fn for_display_with(html: &str, image: impl Fn(&str) -> Option<String>) -> S
     out
 }
 
-/// The web addresses of the signature's images (those it keeps), in order, at most 10.
-/// Its own pictures (`signature_pictures`) are not among them: they are never downloaded.
-pub fn image_sources(html: &str) -> Vec<String> {
+/// The `src` of each image the signature keeps, in order, once each.
+fn sources(html: &str) -> Vec<String> {
     let html = clean(html);
     let fragment = Html::parse_fragment(&html);
     let mut sources: Vec<String> = Vec::new();
@@ -398,48 +423,59 @@ pub fn image_sources(html: &str) -> Vec<String> {
     {
         if element.value().name() == "img"
             && let Some(src) = element.value().attr("src")
-            && crate::signature_pictures::id_of(src).is_none()
             && !sources.iter().any(|s| s == src)
         {
             sources.push(src.to_string());
         }
     }
-    sources.truncate(10);
     sources
 }
 
-/// The signature's HTML with its picture laid out as `picture` says: beside the text (a
-/// table, as mail apps lay out a signature: no border, the picture centred on the text)
-/// or above it. Written as `clean` writes it, so a draft's signature can be told from it.
-pub fn with_picture(html: &str, picture: &crate::settings::SignaturePicture) -> String {
-    use crate::settings::PicturePlacement;
+/// The web addresses of the signature's images (those it keeps), in order, at most 10.
+/// Its own pictures (`signature_pictures`) are not among them: they are never downloaded.
+pub fn image_sources(html: &str) -> Vec<String> {
+    sources(html)
+        .into_iter()
+        .filter(|src| crate::signature_pictures::id_of(src).is_none())
+        .take(10)
+        .collect()
+}
+
+/// The ids of the signature's own pictures (`signature_pictures`), wherever they are in
+/// its text, in order, once each.
+pub fn pictures(html: &str) -> Vec<String> {
+    sources(html)
+        .iter()
+        .filter_map(|src| crate::signature_pictures::id_of(src).map(str::to_string))
+        .collect()
+}
+
+/// The signature's HTML with a picture kept the old way (`Signature::picture`) put into the
+/// text itself, at the size it was shown: beside the text as the text editor lays a picture
+/// out there (`beside`), or on a line of its own at the start. Written as `clean` writes it
+/// (and the text editor keeps it, `clean_simple`); the text as it was when the picture is
+/// not a kept one.
+pub fn inline_picture(html: &str, picture: &crate::settings::SignaturePicture) -> String {
     let src = crate::signature_pictures::src(&picture.id);
     if crate::signature_pictures::id_of(&src).is_none() {
         return html.to_string();
     }
     let (width, height) = picture_size(picture);
     let alt = escape_attr(&picture.alt.chars().take(200).collect::<String>());
-    let img = format!(
-        "<img src=\"{src}\" alt=\"{alt}\" width=\"{width}\" height=\"{height}\" style=\"display:block;border:0;min-width:{width}px\">"
-    );
+    let img = format!("<img src=\"{src}\" alt=\"{alt}\" width=\"{width}\" height=\"{height}\">");
     let text = html.trim();
-    let laid_out = match picture.placement {
-        _ if text.is_empty() => img,
-        PicturePlacement::Beside => format!(
-            "<table cellpadding=\"0\" cellspacing=\"0\" border=\"0\" style=\"border-collapse:collapse\"><tbody><tr><td valign=\"middle\" width=\"{width}\" style=\"padding:0 16px 0 0;min-width:{width}px\">{img}</td><td valign=\"middle\">{text}</td></tr></tbody></table>"
-        ),
-        PicturePlacement::Above => {
-            format!("<div style=\"margin:0 0 12px 0\">{img}</div>{text}")
-        }
+    let placed = match picture.placement {
+        crate::settings::PicturePlacement::Beside if !text.is_empty() => beside(&img, text),
+        _ => format!("<div>{img}</div>{text}"),
     };
-    clean(&laid_out)
+    clean(&placed)
 }
 
-/// The size a signature's picture is shown at, in CSS pixels: as tall as its size says
-/// (never taller than half its pixels, so it stays sharp), at most 300 wide.
+/// The size a signature's picture kept the old way is shown at, in CSS pixels: as tall as
+/// its size says (never taller than the picture itself), at most 300 wide.
 pub fn picture_size(picture: &crate::settings::SignaturePicture) -> (u32, u32) {
     let (w, h) = (picture.width.max(1), picture.height.max(1));
-    let mut height = picture.size.height().min(h.div_ceil(2).max(16));
+    let mut height = picture.size.height().min(h);
     let mut width = (u64::from(w) * u64::from(height)).div_ceil(u64::from(h)) as u32;
     if width > 300 {
         width = 300;
@@ -500,7 +536,9 @@ fn unescape(text: &str) -> String {
 }
 
 /// Whether the formatted text editor can edit this signature without dropping anything
-/// (images, tables, styles, fonts and the like are only kept by the HTML view).
+/// (images from the web, tables, styles, fonts and the like are only kept by the HTML
+/// view). Its own pictures (`signature_pictures`) it places and sizes itself, and lays
+/// one out beside the text (`beside`).
 pub fn fits_text_editor(html: &str) -> bool {
     let html = clean(html);
     let fragment = Html::parse_fragment(&html);
@@ -512,12 +550,52 @@ pub fn fits_text_editor(html: &str) -> bool {
         .all(|element| {
             let name = element.value().name();
             SIMPLE.contains(&name)
+                && (name != "table" || beside_layout(element))
                 && element.value().attrs().all(|(attr, _)| {
                     attr == "style" && edited_style(element.value().attr("style").unwrap_or(""))
                         || name == "a" && attr == "href"
                         || name == "font" && matches!(attr, "color" | "size" | "face")
+                        || name == "table"
+                            && matches!(attr, "border" | "cellpadding" | "cellspacing")
+                        || name == "td" && attr == "valign"
+                        || name == "img"
+                            && matches!(
+                                attr,
+                                "src" | "alt" | "width" | "height" | "border" | "style"
+                            )
+                            && element
+                                .value()
+                                .attr("src")
+                                .is_some_and(|src| crate::signature_pictures::id_of(src).is_some())
                 })
         })
+}
+
+/// Whether `table` is a picture beside the text (`beside`): one row of two cells, a
+/// signature's own picture in the first.
+fn beside_layout(table: ElementRef) -> bool {
+    let rows: Vec<ElementRef> = table
+        .descendants()
+        .filter_map(ElementRef::wrap)
+        .filter(|e| e.value().name() == "tr")
+        .collect();
+    let [row] = rows.as_slice() else {
+        return false;
+    };
+    let cells: Vec<ElementRef> = row
+        .children()
+        .filter_map(ElementRef::wrap)
+        .filter(|e| e.value().name() == "td")
+        .collect();
+    let [picture, _text] = cells.as_slice() else {
+        return false;
+    };
+    picture.descendants().filter_map(ElementRef::wrap).any(|e| {
+        e.value().name() == "img"
+            && e.value()
+                .attr("src")
+                .is_some_and(|src| crate::signature_pictures::id_of(src).is_some())
+    })
 }
 
 /// Whether the formatted text editor keeps every property of this (cleaned) inline style:
@@ -849,6 +927,10 @@ fn open_tag(name: &str, element: &scraper::node::Element, profile: Profile) -> O
         let src = element.attr("src").and_then(|s| {
             if profile == Profile::Message {
                 safe_image_data(s).or_else(|| safe_url(s, false))
+            } else if profile == Profile::Simple {
+                // The text editor places, moves and sizes the signature's own pictures;
+                // an image from the web is for the HTML editor.
+                crate::signature_pictures::id_of(s).map(crate::signature_pictures::src)
             } else {
                 // A picture of the signature's own, kept on this device.
                 crate::signature_pictures::id_of(s)
@@ -891,7 +973,11 @@ fn open_tag(name: &str, element: &scraper::node::Element, profile: Profile) -> O
         if profile == Profile::Message {
             push_names(&mut tag, element);
         }
-        push_style(&mut tag, element, profile);
+        if profile != Profile::Message && crate::signature_pictures::id_of(&src).is_some() {
+            tag.push_str(&format!(" style=\"{PICTURE_STYLE}\""));
+        } else {
+            push_style(&mut tag, element, profile);
+        }
         tag.push('>');
         return Some(tag);
     }
@@ -905,7 +991,12 @@ fn open_tag(name: &str, element: &scraper::node::Element, profile: Profile) -> O
     let simple = profile == Profile::Simple;
     for (attr, value) in element.attrs() {
         let value = value.trim();
-        if simple && !matches!(attr, "color" | "size" | "face") {
+        if simple
+            && !matches!(
+                attr,
+                "color" | "size" | "face" | "border" | "cellpadding" | "cellspacing" | "valign"
+            )
+        {
             continue;
         }
         if matches!(attr, "width" | "height") {
@@ -1832,49 +1923,146 @@ mod tests {
     }
 
     #[test]
-    fn a_picture_beside_the_text_is_a_table_written_as_clean_writes_it() {
+    fn a_picture_kept_the_old_way_goes_into_the_text_at_its_start() {
         use crate::settings::PicturePlacement;
-        let text = "<div><b>Luan</b></div><div><a href=\"https://nimbra.me\">nimbra.me</a></div>";
+        let text = "<div><b>Luan</b></div><div><a href=\"https://nimbra.me/\">nimbra.me</a></div>";
         for placement in [PicturePlacement::Beside, PicturePlacement::Above] {
-            let html = with_picture(text, &picture(placement));
+            let html = inline_picture(text, &picture(placement));
+            // Written as both cleans write it: the text editor keeps it as it is.
             assert_eq!(clean(&html), html, "{placement:?}");
-            assert!(html.contains(&format!("src=\"nimbra-sig:{}\"", "a".repeat(64))));
+            assert_eq!(clean_simple(&html), html, "{placement:?}");
+            assert!(fits_text_editor(&html), "{placement:?}");
+            let start = match placement {
+                PicturePlacement::Beside => {
+                    "<table border=\"0\" cellpadding=\"0\" cellspacing=\"0\"><tbody><tr><td valign=\"middle\" style=\"padding-right:16px\"><img"
+                }
+                PicturePlacement::Above => "<div><img",
+            };
+            assert!(html.starts_with(start), "{html}");
             assert!(html.contains("width=\"128\" height=\"64\""), "{html}");
             assert!(html.contains("alt=\"Nimbra &quot;logo&quot;\""), "{html}");
-            assert!(html.contains("<b>Luan</b>"));
-            assert_eq!(
-                html.contains("<table"),
-                placement == PicturePlacement::Beside
-            );
+            assert!(html.contains(text), "{html}");
+            assert_eq!(pictures(&html), vec!["a".repeat(64)]);
         }
         // No text: the picture alone.
-        let alone = with_picture("", &picture(PicturePlacement::Beside));
-        assert!(alone.starts_with("<img") && !alone.contains("<table"));
-        // A long line of text never squeezes the picture away.
-        let beside = with_picture(text, &picture(PicturePlacement::Beside));
+        let alone = inline_picture("", &picture(PicturePlacement::Beside));
         assert!(
-            beside.contains("<td valign=\"middle\" width=\"128\""),
-            "{beside}"
+            alone.starts_with("<div><img") && alone.ends_with("</div>"),
+            "{alone}"
         );
-        assert!(beside.contains("min-width:128px"), "{beside}");
         // Not a kept picture's id: the text as it was.
         let mut odd = picture(PicturePlacement::Beside);
         odd.id = "../x".into();
-        assert_eq!(with_picture(text, &odd), text);
+        assert_eq!(inline_picture(text, &odd), text);
     }
 
     #[test]
-    fn a_picture_is_never_shown_larger_than_sharp_or_wider_than_300() {
+    fn a_picture_is_never_shown_larger_than_itself_or_wider_than_300() {
         use crate::settings::PictureSize;
         let mut p = picture(crate::settings::PicturePlacement::Beside);
         p.size = PictureSize::Large;
-        assert_eq!(picture_size(&p), (128, 64));
+        assert_eq!(picture_size(&p), (192, 96));
         p.height = 192;
         p.width = 192;
         assert_eq!(picture_size(&p), (96, 96));
         p.width = 600;
         p.height = 100;
         assert_eq!(picture_size(&p), (300, 50));
+        // A small logo (#752: 200×53) at its own size, whichever size was asked.
+        p.width = 200;
+        p.height = 53;
+        for size in [PictureSize::Medium, PictureSize::Large] {
+            p.size = size;
+            assert_eq!(picture_size(&p), (200, 53), "{size:?}");
+        }
+        p.size = PictureSize::Small;
+        assert_eq!(picture_size(&p), (151, 40));
+    }
+
+    #[test]
+    fn the_text_editor_takes_one_table_a_picture_beside_the_text() {
+        let picture = format!(
+            "<img src=\"nimbra-sig:{}\" style=\"vertical-align:middle\">",
+            "f".repeat(64)
+        );
+        let laid_out = beside(&picture, "<div>Ana</div><div><b>Nimbra</b></div>");
+        assert_eq!(clean(&laid_out), laid_out);
+        assert_eq!(clean_simple(&laid_out), laid_out);
+        assert!(fits_text_editor(&laid_out));
+        assert!(fits_text_editor(&format!(
+            "<div>Best,</div>{laid_out}<div>Street 1</div>"
+        )));
+        // Any other table is for the HTML view: no picture in its first cell, other cells, rows.
+        for table in [
+            beside("<b>x</b>", "Ana"),
+            beside(
+                &picture.replace("nimbra-sig:ffff", "https://e.com/ffff"),
+                "Ana",
+            ),
+            "<table><tr><td>a</td></tr></table>".to_string(),
+            format!("<table><tr><td>{picture}</td><td>a</td><td>b</td></tr></table>"),
+            format!(
+                "<table><tr><td>{picture}</td><td>a</td></tr><tr><td>b</td><td>c</td></tr></table>"
+            ),
+            format!("<table bgcolor=\"#ff0000\"><tr><td>{picture}</td><td>a</td></tr></table>"),
+        ] {
+            assert!(!fits_text_editor(&table), "{table}");
+        }
+    }
+
+    #[test]
+    fn the_text_editor_keeps_the_signatures_own_pictures_only() {
+        let id = "d".repeat(64);
+        let html = format!(
+            "<div>Ana</div><div><img src=\"nimbra-sig:{id}\" alt=\"Logo\" width=\"200\" height=\"53\" style=\"vertical-align:middle\"></div><div>Street 1</div>"
+        );
+        assert_eq!(clean_simple(&html), html);
+        assert_eq!(clean(&html), html);
+        assert!(fits_text_editor(&html));
+        // Centred on its line however it came, in every form: kept, shown and sent.
+        for style in ["", " style=\"vertical-align:top;float:left\""] {
+            let came = format!("<img src=\"nimbra-sig:{id}\"{style}>");
+            for out in [clean(&came), clean_simple(&came)] {
+                assert_eq!(
+                    out,
+                    format!("<img src=\"nimbra-sig:{id}\" style=\"vertical-align:middle\">")
+                );
+            }
+        }
+        let shown = for_display_with(&html, |_| Some("data:image/png;base64,AAAA".to_string()));
+        assert!(shown.contains("style=\"vertical-align:middle\""), "{shown}");
+        // Full width, as a share of the message.
+        let full = format!(
+            "<div><img src=\"nimbra-sig:{id}\" width=\"100%\" style=\"vertical-align:middle\"></div>"
+        );
+        assert_eq!(clean_simple(&full), full);
+        assert!(fits_text_editor(&full));
+        // A picture from the web is still for the HTML view.
+        assert!(!fits_text_editor(
+            "<div><img src=\"https://e.com/l.png\"></div>"
+        ));
+        // Linked, too.
+        let linked = format!(
+            "<div><a href=\"https://nimbra.me/\"><img src=\"nimbra-sig:{id}\" style=\"vertical-align:middle\"></a></div>"
+        );
+        assert_eq!(clean_simple(&linked), linked);
+        // An image from the web, or any other address, is for the HTML editor.
+        for src in [
+            "https://e.com/l.png",
+            "data:image/png;base64,iVBORw0KGgo=",
+            "nimbra-sig:../a",
+            "file:///etc/passwd",
+        ] {
+            let out = clean_simple(&format!("<div>a<img src=\"{src}\">b</div>"));
+            assert_eq!(out, "<div>ab</div>", "{src}");
+        }
+        // Several pictures, anywhere, in order and once each.
+        let other = "e".repeat(64);
+        let two = format!(
+            "<img src=\"nimbra-sig:{other}\"><div>x</div><img src=\"nimbra-sig:{id}\"><img src=\"nimbra-sig:{other}\"><img src=\"https://e.com/l.png\">"
+        );
+        assert_eq!(pictures(&two), vec![other.clone(), id.clone()]);
+        assert_eq!(image_sources(&two), vec!["https://e.com/l.png".to_string()]);
     }
 
     #[test]
@@ -1908,7 +2096,7 @@ mod tests {
     fn a_drafts_picture_is_the_kept_one_again() {
         use base64::Engine as _;
         let id = "c".repeat(64);
-        let saved = with_picture("<div>Ana</div>", &{
+        let saved = inline_picture("<div>Ana</div>", &{
             let mut p = picture(crate::settings::PicturePlacement::Beside);
             p.id = id.clone();
             p
