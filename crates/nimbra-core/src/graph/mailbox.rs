@@ -129,8 +129,11 @@ struct ListCursor {
     skip: usize,
 }
 
+const DELTA_CURSOR_VERSION: u8 = 2;
+
 #[derive(Serialize, Deserialize)]
 struct Cursor {
+    version: u8,
     folders: BTreeMap<String, String>,
     at_ms: i64,
     #[serde(default)]
@@ -769,6 +772,7 @@ impl Provider for MailClient {
     fn profile(&self) -> Result<(String, String)> {
         let _: Folder = self.get("me/mailFolders/inbox")?;
         let cursor = Cursor {
+            version: DELTA_CURSOR_VERSION,
             folders: BTreeMap::new(),
             at_ms: chrono::Utc::now().timestamp_millis(),
             progress: BTreeMap::new(),
@@ -797,7 +801,11 @@ impl Provider for MailClient {
         }
     }
     fn history(&self, start: &str) -> Result<Changes> {
-        self.delta(serde_json::from_str(start).map_err(|_| HistoryExpired)?)
+        let cursor: Cursor = serde_json::from_str(start).map_err(|_| HistoryExpired)?;
+        if cursor.version != DELTA_CURSOR_VERSION {
+            return Err(HistoryExpired.into());
+        }
+        self.delta(cursor)
     }
     fn threads_page(
         &self,
